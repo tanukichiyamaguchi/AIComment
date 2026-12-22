@@ -16,9 +16,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import anthropic
+import httplib2
 import httpx
+from googleapiclient.errors import HttpError
 
-from src import batch_main
+from src import batch_main, sheets_client
 from src.comment_generator import PermanentRunFailureError
 from src.config import LOGS_DIR
 from src.discover import DiscoveredContext
@@ -3396,6 +3398,62 @@ class TestStep1ParallelDownload(unittest.TestCase):
         mock_executor.assert_not_called()
 
 
+class TestStep4RidesOutSheetsOutage(unittest.TestCase):
+    """#125 の回帰（Batch step4）: Drive へ保存した後の出力一覧への記録で Sheets が
+    HTTP 409（ABORTED）を 1 回返しても、再試行して成功にする。
+
+    本物の sheets_client を使い、Google の Sheets サービスだけをモックする。
+    sheets_client の時計と sleep は差し替える（実際には待たない）。
+    """
+
+    _FILE = "256-16-0【B3】実践事例_接遇改善.pdf"
+
+    @patch("src.batch_main.pdf_merger")
+    @patch("src.batch_main.pdf_creator")
+    @patch("src.batch_main.drive_client")
+    @patch("src.batch_main.ensure_fonts")
+    def test_http_409_once_is_retried_and_item_succeeds(
+        self, mock_fonts, mock_drive, mock_creator, mock_merger,
+    ):
+        _install_step4_mocks(mock_drive, mock_merger)
+        clock = MagicMock()
+        clock.monotonic.return_value = 1_000.0
+        service = MagicMock()
+        spreadsheets = service.spreadsheets.return_value
+        spreadsheets.get.return_value.execute.return_value = {
+            "sheets": [
+                {"properties": {"title": t}}
+                for t in ("出力一覧", "出力一覧_医院", "参加者マスター")
+            ]
+        }
+        spreadsheets.values.return_value.get.return_value.execute.return_value = {}
+        append_execute = spreadsheets.values.return_value.append.return_value.execute
+        append_execute.side_effect = [
+            HttpError(httplib2.Response({"status": 409}), b'{"error": {"code": 409}}'),
+            {}, {}, {},
+        ]
+
+        with patch.object(sheets_client, "time", clock), \
+                patch.object(sheets_client, "SPREADSHEET_ID", "sid"), \
+                patch("src.sheets_client.get_sheets_service", return_value=service), \
+                self.assertLogs("jissen_comment", level="INFO") as logs:
+            batch_main.step4_generate_pdfs(
+                _make_profile(), results=_make_batch_results(1),
+                items=_make_batch_items([self._FILE]),
+            )
+
+        joined = "\n".join(logs.output)
+        self.assertIn("Step 4完了: 成功 1/1件, エラー 0/1件", joined)
+        self.assertIn("HttpError 409", joined)
+        self.assertIn("Sheets API 再試行で回復", joined)
+        appended = [c.kwargs["body"]["values"] for c in
+                    spreadsheets.values.return_value.append.call_args_list]
+        self.assertEqual(appended[0][0][0], "256-16-0")
+        self.assertEqual(appended[0][0][6], self._FILE)
+        self.assertEqual(appended[-1][0][0], "完了")
+        self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 1)
+
+
 class TestTeamCaseDistributionBatch(unittest.TestCase):
     """チーム事例の全員配布 e2e（Phase 24・Batch step4）。"""
 
@@ -3441,15 +3499,23 @@ class TestTeamCaseDistributionBatch(unittest.TestCase):
         )
 
         # 報告者 1 + メンバー 2 = 3 回アップロード。
-        # シート記録はメンバー 2 行 + 報告者 1 行 = 計 3 回、いずれも配布完了後（P-031）。
+        # シート記録はメンバー 2 行 + 報告者 1 行を 1 回の追記で、配布完了後（P-031）。
         self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 3)
-        self.assertEqual(mock_sheets.append_output_record.call_count, 3)
-        self.assertEqual(uploads_at_append, [3, 3, 3])
+        mock_sheets.append_output_record.assert_called_once()
+        self.assertEqual(uploads_at_append, [3])
+        record = mock_sheets.append_output_record.call_args.kwargs
+        self.assertEqual(record["management_number"], "001-01-0")
+        self.assertEqual(record["person_name"], "田中太郎")
         # G 列（元ファイル名）はメンバー行も報告者の PDF（管理番号の出どころ）
         self.assertEqual(
-            {c.kwargs["source_file_name"]
-             for c in mock_sheets.append_output_record.call_args_list},
-            {"001-01-0【α】チーム実践_接遇改善.pdf"},
+            record["source_file_name"], "001-01-0【α】チーム実践_接遇改善.pdf",
+        )
+        self.assertEqual(
+            sorted((r["person_name"], r["sample_name"]) for r in record["member_rows"]),
+            [
+                ("佐藤花子", f"【チーム配布】{record['sample_name']}"),
+                ("鈴木一郎", f"【チーム配布】{record['sample_name']}"),
+            ],
         )
         # 医院フォルダURLシートには報告者の医院 + 配布先メンバーの医院も記録
         # される（Phase 27）。

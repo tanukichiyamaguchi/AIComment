@@ -883,6 +883,30 @@ class TestTeamFolderRecorder(unittest.TestCase):
         recorder.record("", "team_folder_x")
         sheets.append_team_folder_record.assert_not_called()
 
+    def test_append_failure_logged_and_retried_by_later_record(self):
+        """索引の行が書けなくても PDF はエラーにしない。同じチームの次の record で再試行。"""
+        recorder, sheets = self._recorder()
+        sheets.append_team_folder_record.side_effect = [TimeoutError("timed out"), None]
+
+        with self.assertLogs("jissen_comment", level="ERROR") as logs:
+            recorder.record("大阪4班", "team_folder_x")  # 例外は出ない
+
+        message = "\n".join(logs.output)
+        self.assertIn("チームフォルダURLシート「出力一覧_チーム」への記録に失敗", message)
+        self.assertIn("https://drive.google.com/drive/folders/team_folder_x", message)
+        self.assertNotIn("大阪4班", message)  # チーム名は伏せる
+        recorder.record("大阪4班", "team_folder_x")
+        self.assertEqual(sheets.append_team_folder_record.call_count, 2)
+        recorder.record("大阪4班", "team_folder_x")  # 記録できた後は追記しない
+        self.assertEqual(sheets.append_team_folder_record.call_count, 2)
+
+    def test_refresh_error_propagates(self):
+        """Google の認証切れはラン全体の停止のため握らない（P-024）。"""
+        recorder, sheets = self._recorder()
+        sheets.append_team_folder_record.side_effect = RefreshError("invalid_grant")
+        with self.assertRaises(RefreshError):
+            recorder.record("大阪4班", "team_folder_x")
+
 
 class TestClinicFolderRecorder(unittest.TestCase):
     """``ClinicFolderRecorder``: 医院フォルダURLシート記録のデデュープ。
@@ -927,6 +951,33 @@ class TestClinicFolderRecorder(unittest.TestCase):
         recorder, sheets = self._recorder()
         recorder.record("", "医院名のみ", "folder_x")
         sheets.append_clinic_folder_record.assert_not_called()
+
+    def test_append_failure_logged_and_retried_by_later_record(self):
+        """索引の行が書けなくても PDF はエラーにしない。同じ医院の次の record で再試行。"""
+        recorder, sheets = self._recorder()
+        sheets.append_clinic_folder_record.side_effect = [
+            ConnectionResetError(104, "Connection reset by peer"), None,
+        ]
+
+        with self.assertLogs("jissen_comment", level="ERROR") as logs:
+            recorder.record("256", "佐藤歯科", "folder_256")  # 例外は出ない
+
+        message = "\n".join(logs.output)
+        self.assertIn("医院フォルダURLシート「出力一覧_医院」への記録に失敗", message)
+        self.assertIn("医院番号 256", message)
+        self.assertIn("https://drive.google.com/drive/folders/folder_256", message)
+        self.assertNotIn("佐藤歯科", message)  # 医院名は伏せる
+        recorder.record("256", "佐藤歯科", "folder_256")
+        self.assertEqual(sheets.append_clinic_folder_record.call_count, 2)
+        recorder.record("256", "佐藤歯科", "folder_256")  # 記録できた後は追記しない
+        self.assertEqual(sheets.append_clinic_folder_record.call_count, 2)
+
+    def test_refresh_error_propagates(self):
+        """Google の認証切れはラン全体の停止のため握らない（P-024）。"""
+        recorder, sheets = self._recorder()
+        sheets.append_clinic_folder_record.side_effect = RefreshError("invalid_grant")
+        with self.assertRaises(RefreshError):
+            recorder.record("256", "佐藤歯科", "folder_256")
 
 
 if __name__ == "__main__":

@@ -1052,6 +1052,7 @@ def step4_generate_pdfs(
                     # 全メンバーのフォルダにも同じ PDF を配布する。シート記録
                     # より **前** に行う（配布失敗 → 記録なし → 再実行で配布
                     # からやり直し。逆順だと配布漏れが恒久化する、P-031）。
+                    member_rows: list[dict[str, str]] = []
                     if is_team_filename(pdf_file_name):
                         team_members = run_common.distribute_team_copies(
                             drive_client, sheets_client, logger,
@@ -1080,26 +1081,29 @@ def step4_generate_pdfs(
                         # メンバー分も出力一覧シートに記録する(報告者と同じ
                         # 管理番号・sample_name に【チーム配布】マーカーを付与し、
                         # 添付資料の【添付資料】マーカーと同じ見分け方にする)。
-                        # あわせてメンバーの医院フォルダも医院フォルダURLシート
-                        # に記録する（配布で新規作成された医院フォルダの URL が
-                        # どのシートにも残らない欠落の解消。同一医院は
+                        # 報告者の行と 1 回の追記でまとめて書く（下の
+                        # append_output_record。一部の行だけ残る中途半端な記録を
+                        # 作らない）。あわせてメンバーの医院フォルダも医院フォルダ
+                        # URLシートに記録する（配布で新規作成された医院フォルダの
+                        # URL がどのシートにも残らない欠落の解消。同一医院は
                         # ClinicFolderRecorder が 1 行にデデュープする）。
+                        member_rows = [
+                            {
+                                "clinic_name": member["clinic_name"],
+                                "person_name": member["person_name"],
+                                "sample_name": f"【チーム配布】{sample_title}",
+                                "drive_url": member["drive_url"],
+                            }
+                            for member in team_members
+                        ]
                         for member in team_members:
-                            sheets_client.append_output_record(
-                                management_number=mgmt_num,
-                                clinic_name=member["clinic_name"],
-                                person_name=member["person_name"],
-                                sample_name=f"【チーム配布】{sample_title}",
-                                drive_url=member["drive_url"],
-                                sheet_name=profile.output_sheet_name,
-                                source_file_name=pdf_file_name,
-                            )
                             clinic_recorder.record(
                                 member["clinic_number"],
                                 member["clinic_name"],
                                 member["clinic_folder_id"],
                             )
 
+                    # チーム事例はメンバーの行（member_rows）が先、報告者の行が最後。
                     sheets_client.append_output_record(
                         management_number=mgmt_num,
                         clinic_name=clinic_name,
@@ -1108,6 +1112,7 @@ def step4_generate_pdfs(
                         drive_url=upload_result["webViewLink"],
                         sheet_name=profile.output_sheet_name,
                         source_file_name=pdf_file_name,
+                        member_rows=member_rows,
                     )
                     # 医院フォルダURLシートに医院を記録（同一医院は 1 行のみ）。
                     clinic_recorder.record(

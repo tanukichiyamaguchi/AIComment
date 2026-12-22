@@ -13,7 +13,11 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import httplib2
+from googleapiclient.errors import HttpError
+
 from src import main as main_module
+from src import sheets_client
 from src.comment_generator import PermanentRunFailureError
 from src.discover import DiscoveredContext
 from src.errors import OperatorInputError
@@ -2648,28 +2652,30 @@ class TestTeamCaseDistribution(unittest.TestCase):
             for c in mock_drive_client.upload_pdf_to_clinic_person.call_args_list
         }
         self.assertEqual(member_names, {"田中太郎", "佐藤花子", "鈴木一郎"})
-        # シート記録は報告者 1 行 + メンバー 2 行（報告者除外）= 計 3 行
-        self.assertEqual(mock_sheets_client.append_output_record.call_count, 3)
-        record_person_names = {
-            c.kwargs["person_name"]
-            for c in mock_sheets_client.append_output_record.call_args_list
-        }
+        # シート記録は 1 回の追記: 報告者の行 + メンバー 2 行（報告者除外。
+        # member_rows が先に書かれる）。一部の行だけ残る記録を作らない。
+        mock_sheets_client.append_output_record.assert_called_once()
+        record = mock_sheets_client.append_output_record.call_args.kwargs
+        self.assertEqual(record["management_number"], "001-01-0")
+        self.assertEqual(record["person_name"], "田中太郎")
+        self.assertEqual(record["sample_name"], "事例タイトル")
+        # G 列（元ファイル名）はメンバー行も報告者の PDF（管理番号の出どころ）
         self.assertEqual(
-            record_person_names, {"田中太郎", "佐藤花子", "鈴木一郎"},
+            record["source_file_name"], "001-01-0【α】チーム実践_接遇改善.pdf",
         )
-        # メンバー分は報告者と同じ管理番号・【チーム配布】マーカー付き
-        member_records = [
-            c.kwargs for c in mock_sheets_client.append_output_record.call_args_list
-            if c.kwargs["person_name"] != "田中太郎"
-        ]
-        self.assertEqual(len(member_records), 2)
-        for kwargs in member_records:
-            self.assertEqual(kwargs["management_number"], "001-01-0")
-            self.assertTrue(kwargs["sample_name"].startswith("【チーム配布】"))
-            # G 列（元ファイル名）は報告者の PDF（管理番号の出どころ）
-            self.assertEqual(
-                kwargs["source_file_name"], "001-01-0【α】チーム実践_接遇改善.pdf",
-            )
+        # メンバー分は各メンバー自身の医院・氏名・URL、【チーム配布】マーカー付き
+        self.assertEqual(
+            sorted(
+                (r["clinic_name"], r["person_name"], r["sample_name"], r["drive_url"])
+                for r in record["member_rows"]
+            ),
+            [
+                ("佐藤歯科", "佐藤花子", "【チーム配布】事例タイトル",
+                 "https://drive.google.com/fake"),
+                ("鈴木歯科", "鈴木一郎", "【チーム配布】事例タイトル",
+                 "https://drive.google.com/fake"),
+            ],
+        )
 
         # 医院フォルダURLシートには報告者の医院 + 配布先メンバーの医院も記録
         # される（Phase 27: 配布で作られた医院フォルダの URL がどのシートにも
@@ -2751,9 +2757,13 @@ class TestTeamCaseDistribution(unittest.TestCase):
 
         main_module.run(test_count=0, profile_name="jissen_default")
 
-        # メンバー 2 行 + 報告者 1 行 = 計 3 回の append_output_record 呼び出し。
-        # いずれの時点でもアップロードは既に 3 回完了している（P-031）。
-        self.assertEqual(uploads_at_append, [3, 3, 3])
+        # メンバー 2 行 + 報告者 1 行を 1 回の append_output_record で記録。
+        # その時点でアップロードは既に 3 回完了している（P-031）。
+        self.assertEqual(uploads_at_append, [3])
+        self.assertEqual(
+            len(mock_sheets_client.append_output_record.call_args.kwargs["member_rows"]),
+            2,
+        )
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -2789,6 +2799,126 @@ class TestTeamCaseDistribution(unittest.TestCase):
             mock_drive_client.upload_pdf_to_clinic_person.call_count, 1,
         )
         mock_sheets_client.find_team_members.assert_not_called()
+
+
+class TestRunRidesOutSheetsOutage(unittest.TestCase):
+    """#125 の回帰: Drive へ保存した後に Sheets が一時的に止まっても、出力一覧への
+    記録を再試行して成功にする（以前はエラー計上・未記録のまま残った）。
+
+    本物の sheets_client を使い、Google の Sheets サービスだけをモックする。
+    sheets_client の時計と sleep は差し替える（実際には待たない）。
+    """
+
+    _FILE = "256-16-0【B3】実践事例_接遇改善.pdf"
+
+    def setUp(self):
+        self.now = 50_000.0
+        clock = MagicMock()
+        clock.monotonic.side_effect = lambda: self.now
+        clock.sleep.side_effect = self._advance
+        for p in (
+            patch.object(sheets_client, "time", clock),
+            patch.object(sheets_client, "SPREADSHEET_ID", "sid"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    def _service(self, append_failures: list[BaseException], seconds_each: float):
+        """出力一覧・医院シート・参加者マスターがある Sheets。values.append は
+        先頭から ``append_failures`` を送出し（1 回 ``seconds_each`` 秒）、以後は成功。
+        """
+        service = MagicMock()
+        spreadsheets = service.spreadsheets.return_value
+        spreadsheets.get.return_value.execute.return_value = {
+            "sheets": [
+                {"properties": {"title": t}}
+                for t in ("出力一覧", "出力一覧_医院", "参加者マスター")
+            ]
+        }
+        spreadsheets.values.return_value.get.return_value.execute.return_value = {}
+        failures = list(append_failures)
+
+        def _append_execute(*args, **kwargs):
+            if failures:
+                self.now += seconds_each
+                raise failures.pop(0)
+            return {}
+
+        spreadsheets.values.return_value.append.return_value.execute.side_effect = (
+            _append_execute
+        )
+        return service
+
+    def _run(self, service):
+        with patch("src.discover.load_profile", return_value=_make_profile()), \
+                patch("src.main.drive_client") as mock_drive, \
+                patch("src.main.comment_generator") as mock_gen, \
+                patch("src.main.pdf_reader") as mock_reader, \
+                patch("src.main.pdf_creator") as mock_creator, \
+                patch("src.main.pdf_merger") as mock_merger, \
+                patch("src.main.ensure_fonts"), \
+                patch("src.main.gmail_client"), \
+                patch("src.sheets_client.get_sheets_service", return_value=service):
+            _install_run_mocks(
+                mock_drive, mock_gen, mock_reader, mock_creator, mock_merger,
+                pdf_files=[{"id": "id_1", "name": self._FILE}],
+            )
+            main_module.run(test_count=0, profile_name="jissen_default")
+        return mock_drive
+
+    def _assert_recorded_without_error(self, service, mock_drive):
+        appended = [
+            c.kwargs["body"]["values"]
+            for c in service.spreadsheets.return_value.values.return_value
+            .append.call_args_list
+        ]
+        output_rows = [rows for rows in appended if rows[0][0] == "256-16-0"]
+        self.assertEqual(len(output_rows), 1)
+        self.assertEqual(output_rows[0][0][6], self._FILE)
+        marker = appended[-1][0]
+        self.assertEqual(marker[0], "完了")
+        self.assertTrue(marker[2].startswith("成功 1件 / エラー 0件"), marker[2])
+        # Drive への保存は 1 回だけ（記録のためにやり直していない）
+        self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 1)
+
+    def test_http_409_once_is_retried_and_item_succeeds(self):
+        """#125 の 2 件目: HttpError 409（ABORTED）は以前は再試行されなかった。"""
+        service = self._service([_http_error(409)], seconds_each=0.5)
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            mock_drive = self._run(service)
+
+        self._assert_recorded_without_error(service, mock_drive)
+        joined = "\n".join(logs.output)
+        self.assertIn("Sheets API 一過性エラー（1回目", joined)
+        self.assertIn("HttpError 409", joined)
+        self.assertIn("Sheets API 再試行で回復", joined)
+        self.assertNotIn("処理エラー", joined)
+
+    def test_timeout_storm_shorter_than_budget_is_ridden_out(self):
+        """#125 の 1 件目: 60 秒のタイムアウトが約 10〜13 分続いた後に回復 → 記録できる。"""
+        storm = [TimeoutError("The read operation timed out")] * 8
+        service = self._service(storm, seconds_each=60.0)
+
+        with self.assertLogs("jissen_comment", level="WARNING") as logs:
+            mock_drive = self._run(service)
+
+        self._assert_recorded_without_error(service, mock_drive)
+        retries = [line for line in logs.output if "Sheets API 一過性エラー（" in line]
+        self.assertEqual(len(retries), 8)
+        self.assertIn("TimeoutError", retries[-1])
+        self.assertGreaterEqual(self.now - 50_000.0, 8 * 60)
+        self.assertLess(self.now - 50_000.0, sheets_client._SHEETS_WRITE_RETRY_BUDGET_S)
+
+
+def _http_error(status: int) -> HttpError:
+    return HttpError(
+        httplib2.Response({"status": status}),
+        b'{"error": {"code": %d, "status": "ABORTED"}}' % status,
+    )
 
 
 class TestMainReportsStopReasons(unittest.TestCase):

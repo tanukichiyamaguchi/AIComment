@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import socket
+import ssl
 import unittest
 from unittest.mock import MagicMock, patch
+
+import httplib2
+from google.auth.exceptions import RefreshError, TransportError
+from googleapiclient.errors import HttpError
 
 from src import sheets_client
 
@@ -490,39 +496,6 @@ class TestAppendClinicFolderRecord(unittest.TestCase):
         self.assertEqual(len(output_update.kwargs["body"]["values"][0]), 7)
         self.assertIn("A1:G1", output_update.kwargs["range"])
 
-    @patch("src.sheets_client.get_sheets_service")
-    def test_append_clinic_folder_record_passes_num_retries(
-        self, mock_get_service
-    ):
-        """``append_clinic_folder_record`` の全 ``execute()`` に num_retries が渡る。"""
-        service = _build_service_with_sheets(["出力一覧_医院"])
-        service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
-            "values": [["医院番号"]]
-        }
-        mock_get_service.return_value = service
-
-        sheets_client.append_clinic_folder_record(
-            clinic_number="001",
-            clinic_name="A",
-            clinic_folder_url="url",
-            spreadsheet_id="sid",
-            sheet_name="出力一覧_医院",
-        )
-
-        append_execute = (
-            service.spreadsheets.return_value.values.return_value.append
-            .return_value.execute
-        )
-        self.assertEqual(
-            append_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
-        meta_execute = service.spreadsheets.return_value.get.return_value.execute
-        self.assertEqual(
-            meta_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
-
 
 class TestGetRecordedClinicNumbers(unittest.TestCase):
     """``get_recorded_clinic_numbers``（医院シート重複防止のキー取得）。"""
@@ -623,30 +596,6 @@ class TestGetRecordedClinicNumbers(unittest.TestCase):
         with patch.object(sheets_client, "SPREADSHEET_ID", ""):
             with self.assertRaises(ValueError):
                 sheets_client.get_recorded_clinic_numbers()
-
-    @patch("src.sheets_client.get_sheets_service")
-    def test_passes_num_retries(self, mock_get_service):
-        """全 ``execute()`` に num_retries が渡る（P-017 準拠）。"""
-        service = self._build_service(["出力一覧_医院"], [["001"]])
-        mock_get_service.return_value = service
-
-        sheets_client.get_recorded_clinic_numbers(
-            spreadsheet_id="sid", sheet_name="出力一覧_医院",
-        )
-
-        meta_execute = service.spreadsheets.return_value.get.return_value.execute
-        self.assertEqual(
-            meta_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
-        values_execute = (
-            service.spreadsheets.return_value.values.return_value.get
-            .return_value.execute
-        )
-        self.assertEqual(
-            values_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
 
 
 class TestAppendTeamFolderRecord(unittest.TestCase):
@@ -776,89 +725,600 @@ class TestGetRecordedTeamNames(unittest.TestCase):
                 sheets_client.get_recorded_team_names()
 
 
-class TestGoogleApiRetry(unittest.TestCase):
-    """Sheets API 呼び出しが ``num_retries`` 付きで ``execute()`` されることを検証する。
+# ─────────────────────────────────────────────────────────────────────
+# Sheets API の再試行（``_execute`` / ``is_transient_google_error``、#125）
+# ─────────────────────────────────────────────────────────────────────
 
-    Google Sheets API は 503 / 429 などの一過性エラーを一定確率で返すため、
-    ``execute(num_retries=N)`` で指数バックオフ・リトライさせる。これが無いと
-    503 が 1 回起きただけでワークフロー全体がクラッシュする（P-017）。
+
+def _http_error(status: int, content: bytes | None = None) -> HttpError:
+    """googleapiclient が送出するのと同じ形の ``HttpError``（本文は省略可）。"""
+    if content is None:
+        content = b'{"error": {"code": %d, "message": "error %d"}}' % (status, status)
+    return HttpError(httplib2.Response({"status": status}), content)
+
+
+# 回数制限の 403（googleapiclient の内蔵リトライが再試行していたもの）。
+# Google API の JSON エラー本文の 2 つの形: object（error.errors[0].reason）と
+# 配列（[0].error.errors.reason）。
+_RATE_LIMIT_403 = (
+    b'{"error": {"errors": [{"domain": "usageLimits", "reason": "rateLimitExceeded",'
+    b' "message": "Rate Limit Exceeded"}], "code": 403, "message": "Rate Limit Exceeded"}}'
+)
+_USER_RATE_LIMIT_403 = (
+    b'{"error": {"errors": [{"domain": "usageLimits", "reason": "userRateLimitExceeded",'
+    b' "message": "User Rate Limit Exceeded"}], "code": 403,'
+    b' "message": "User Rate Limit Exceeded"}}'
+)
+_RATE_LIMIT_403_LIST_SHAPE = (
+    b'[{"error": {"code": 403, "message": "Rate Limit Exceeded",'
+    b' "errors": {"reason": "rateLimitExceeded"}}}]'
+)
+
+
+class _FakeClock:
+    """``sheets_client.time`` の代わり。sleep は実際には待たず時計を進めるだけ。"""
+
+    def __init__(self) -> None:
+        self.now = 10_000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class TestIsTransientGoogleError(unittest.TestCase):
+    """一過性エラー（待てば成功し得る）と恒久エラーの分類表。"""
+
+    def test_classification_table(self):
+        cases = [
+            (_http_error(408), True),
+            (_http_error(409), True),   # Sheets ABORTED（#125 の 2 件目）
+            (_http_error(429), True),
+            (_http_error(500), True),
+            (_http_error(502), True),
+            (_http_error(503), True),
+            (_http_error(504), True),
+            (TimeoutError("The read operation timed out"), True),  # #125 の 1 件目
+            (socket.timeout("timed out"), True),
+            (ConnectionResetError(104, "Connection reset by peer"), True),
+            (ConnectionRefusedError(111, "Connection refused"), True),
+            (ssl.SSLError("EOF occurred in violation of protocol"), True),
+            (httplib2.ServerNotFoundError("Unable to find the server"), True),
+            (TransportError("connection aborted"), True),
+            (_http_error(400), False),
+            (_http_error(401), False),
+            (_http_error(403), False),
+            (_http_error(404), False),
+            (RefreshError("invalid_grant: Token has been expired or revoked."), False),
+            (ValueError("bad"), False),
+            (KeyError("sheets"), False),
+            (RuntimeError("bug"), False),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=repr(exc)):
+                self.assertIs(sheets_client.is_transient_google_error(exc), expected)
+
+    def test_403_only_rate_limit_reasons_are_transient(self):
+        """403 は googleapiclient の内蔵リトライと同じ規則: 理由が回数制限のときだけ。"""
+        cases = [
+            # 回数制限（object の形 / 配列の形）→ 再試行
+            ("rateLimitExceeded", _RATE_LIMIT_403, True),
+            ("userRateLimitExceeded", _USER_RATE_LIMIT_403, True),
+            ("配列の形", _RATE_LIMIT_403_LIST_SHAPE, True),
+            # errors が無ければ status、それも無ければ message の値そのもの
+            ("message の値", b'{"error": {"code": 403, "message": "rateLimitExceeded"}}',
+             True),
+            ("status が message より先",
+             b'{"error": {"code": 403, "status": "PERMISSION_DENIED",'
+             b' "message": "rateLimitExceeded"}}', False),
+            # 回数制限以外の 403 → 恒久
+            ("権限なし（Sheets v4）",
+             b'{"error": {"code": 403, "message": "The caller does not have permission",'
+             b' "status": "PERMISSION_DENIED"}}', False),
+            ("スコープ不足",
+             b'{"error": {"code": 403, "message": "Request had insufficient authentication'
+             b' scopes.", "errors": [{"message": "Insufficient Permission", "domain":'
+             b' "global", "reason": "insufficientPermissions"}], "status":'
+             b' "PERMISSION_DENIED"}}', False),
+            # error.details は読まない（googleapiclient も読まない）
+            ("details の理由",
+             b'{"error": {"code": 403, "message": "Quota exceeded", "status":'
+             b' "PERMISSION_DENIED", "details": [{"@type":'
+             b' "type.googleapis.com/google.rpc.ErrorInfo", "reason":'
+             b' "RATE_LIMIT_EXCEEDED", "domain": "googleapis.com"}]}}', False),
+            # 読めない本文 → 恒久（例外も出さない）
+            ("HTML", b"<html><body>403 Forbidden</body></html>", False),
+            ("空", b"", False),
+            ("UTF-8 でない", b"\xff\xfe\x00", False),
+            ("error が文字列", b'{"error": "rateLimitExceeded"}', False),
+            ("error が数値", b'{"error": 5}', False),
+            ("errors が空", b'{"error": {"code": 403, "errors": []}}', False),
+            ("配列の形で errors がリスト",
+             b'[{"error": {"errors": [{"reason": "rateLimitExceeded"}]}}]', False),
+            ("reason がリスト",
+             b'{"error": {"errors": [{"reason": ["rateLimitExceeded"]}]}}', False),
+            ("null", b"null", False),
+            ("空の配列", b"[]", False),
+        ]
+        for name, content, expected in cases:
+            with self.subTest(name):
+                self.assertIs(
+                    sheets_client.is_transient_google_error(_http_error(403, content)),
+                    expected,
+                )
+
+
+class TestSheetsExecuteRetry(unittest.TestCase):
+    """``_execute``: 一過性エラーを時間の枠（書き込み 900 秒 / 読み取り 120 秒）で再試行。
+
+    時計と sleep は ``_FakeClock`` に差し替える（実際には待たない）。
     """
 
-    @patch("src.sheets_client.get_sheets_service")
-    def test_get_processed_management_numbers_passes_num_retries(
-        self, mock_get_service
-    ):
-        """``get_processed_management_numbers`` の get/values.get に num_retries が渡る。"""
-        service = TestGetProcessedManagementNumbers._build_service(
-            ["出力一覧"], [["001-01-0"]],
-        )
-        mock_get_service.return_value = service
+    def setUp(self):
+        self.clock = _FakeClock()
+        patches = [
+            patch.object(sheets_client, "time", self.clock),
+            patch.object(sheets_client.random, "uniform", return_value=1.0),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        throttle = patch.object(sheets_client, "_throttle_sheets_write")
+        self.throttle = throttle.start()
+        self.addCleanup(throttle.stop)
 
-        sheets_client.get_processed_management_numbers(
-            spreadsheet_id="sid", sheet_name="出力一覧",
+    def _request(self, *outcomes, seconds_per_attempt: float = 0.0):
+        """``execute()`` が outcomes を順に返す（例外なら送出する）リクエスト。
+
+        ``seconds_per_attempt`` で 1 回の試行にかかる時間（例: HTTP の 60 秒
+        タイムアウト）を時計に足す。
+        """
+        remaining = list(outcomes)
+
+        def _execute_once(*args, **kwargs):
+            self.clock.now += seconds_per_attempt
+            outcome = remaining.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        request = MagicMock()
+        request.execute.side_effect = _execute_once
+        return request
+
+    def test_409_retried_then_succeeds(self):
+        """#125: HTTP 409（ABORTED）は googleapiclient では再試行されなかった。"""
+        request = self._request(_http_error(409), {"updates": 1})
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            result = sheets_client._execute(request, write=True)
+
+        self.assertEqual(result, {"updates": 1})
+        self.assertEqual(request.execute.call_count, 2)
+        # googleapiclient 内蔵の再試行（num_retries）は使わない = 再試行を二重にしない
+        request.execute.assert_called_with()
+        self.assertEqual(self.clock.sleeps, [4.0])
+        joined = "\n".join(logs.output)
+        self.assertIn("Sheets API 一過性エラー（1回目, 経過 0秒）: HttpError 409", joined)
+        self.assertIn("4.0秒後に再試行", joined)
+        self.assertIn("Sheets API 再試行で回復", joined)
+
+    def test_success_without_retry_logs_nothing(self):
+        request = self._request({"values": []})
+        with self.assertNoLogs("jissen_comment", level="INFO"):
+            self.assertEqual(sheets_client._execute(request), {"values": []})
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_timeout_storm_retried_until_write_budget_then_raised(self):
+        """タイムアウト（1 試行 60 秒）が続くと、経過 900 秒を過ぎた失敗で諦める。"""
+        storm = [TimeoutError("The read operation timed out")] * 30
+        request = self._request(*storm, seconds_per_attempt=60.0)
+
+        with self.assertLogs("jissen_comment", level="WARNING") as logs:
+            with self.assertRaises(TimeoutError):
+                sheets_client._execute(request, write=True)
+
+        # 待ち 4, 8, 16, 32, 60, 60, ... と 60 秒の試行 → 10 回目（経過 960 秒）で打ち切り
+        self.assertEqual(request.execute.call_count, 10)
+        self.assertEqual(self.clock.sleeps, [4, 8, 16, 32, 60, 60, 60, 60, 60])
+        self.assertEqual(self.clock.now - 10_000.0, 960.0)
+        self.assertIn("再試行を打ち切り（10回目, 経過 960秒）: TimeoutError", logs.output[-1])
+
+    def test_read_uses_shorter_budget(self):
+        """読み取りは 120 秒で諦める（同じタイムアウトの嵐で 2 回目の失敗で打ち切り）。"""
+        storm = [TimeoutError("The read operation timed out")] * 30
+        request = self._request(*storm, seconds_per_attempt=60.0)
+
+        with self.assertRaises(TimeoutError):
+            sheets_client._execute(request)
+
+        self.assertEqual(request.execute.call_count, 2)
+        self.assertEqual(self.clock.sleeps, [4])
+
+    def test_outage_shorter_than_write_budget_is_ridden_out(self):
+        """#125 の再現: 約 12.5 分のタイムアウトの後に回復 → 例外なしで記録できる。"""
+        outcomes = [TimeoutError("The read operation timed out")] * 9 + [{"ok": True}]
+        request = self._request(*outcomes, seconds_per_attempt=60.0)
+
+        self.assertEqual(sheets_client._execute(request, write=True), {"ok": True})
+        self.assertEqual(request.execute.call_count, 10)
+
+    def test_permanent_errors_raised_immediately_without_retry(self):
+        for exc in (
+            _http_error(400), _http_error(401), _http_error(403), _http_error(404),
+            RefreshError("invalid_grant"), ValueError("bug"),
+        ):
+            with self.subTest(exc=repr(exc)):
+                self.clock.sleeps.clear()
+                request = self._request(exc, {"never": "reached"})
+                with self.assertRaises(type(exc)) as cm:
+                    sheets_client._execute(request, write=True)
+                self.assertIs(cm.exception, exc)
+                self.assertEqual(request.execute.call_count, 1)
+                self.assertEqual(self.clock.sleeps, [])
+
+    def test_other_transient_errors_retried(self):
+        for exc in (
+            _http_error(429), _http_error(500), _http_error(503),
+            _http_error(403, _RATE_LIMIT_403), _http_error(403, _USER_RATE_LIMIT_403),
+            ConnectionResetError(104, "Connection reset by peer"),
+            ssl.SSLError("EOF occurred in violation of protocol"),
+            TransportError("token refresh: connection aborted"),
+        ):
+            with self.subTest(exc=repr(exc)):
+                request = self._request(exc, {"ok": True})
+                self.assertEqual(sheets_client._execute(request), {"ok": True})
+                self.assertEqual(request.execute.call_count, 2)
+
+    def test_backoff_grows_to_60_seconds_with_jitter(self):
+        """待ち時間は min(4 * 2**(k-1), 60) × 0.5〜1.0。"""
+        request = self._request(*([_http_error(503)] * 6), {"ok": True})
+        with patch.object(sheets_client.random, "uniform", return_value=0.5) as jitter:
+            sheets_client._execute(request, write=True)
+        jitter.assert_called_with(0.5, 1.0)
+        self.assertEqual(self.clock.sleeps, [2, 4, 8, 16, 30, 30])
+
+    def test_write_throttles_once_per_attempt(self):
+        """P-023: 再試行も quota を使うため、書き込みは試行ごとに throttle する。"""
+        request = self._request(_http_error(409), _http_error(503), {"ok": True})
+        sheets_client._execute(request, write=True)
+        self.assertEqual(request.execute.call_count, 3)
+        self.assertEqual(self.throttle.call_count, 3)
+
+    def test_read_is_not_throttled(self):
+        request = self._request(_http_error(503), {"ok": True})
+        sheets_client._execute(request)
+        self.throttle.assert_not_called()
+
+    def test_budget_override_extends_a_read_without_throttling_it(self):
+        """``budget_s``: 読み取りに書き込みと同じ枠を使わせる（throttle はしない）。"""
+        storm = [TimeoutError("The read operation timed out")] * 3 + [{"ok": True}]
+        request = self._request(*storm, seconds_per_attempt=60.0)
+
+        result = sheets_client._execute(
+            request, budget_s=sheets_client._SHEETS_WRITE_RETRY_BUDGET_S,
         )
 
-        meta_execute = service.spreadsheets.return_value.get.return_value.execute
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(request.execute.call_count, 4)  # 経過 192 秒の失敗も再試行
+        self.throttle.assert_not_called()
+
+
+class TestSetupReadsBeforeWriteUseWriteBudget(unittest.TestCase):
+    """追記の直前にタブを準備する読み取り（タブ一覧・ヘッダー行）は書き込みと同じ
+    15 分の枠で再試行する（2 分で諦めると、Drive 保存済みの PDF の記録が落ちる）。
+    実行開始時に読む参加者マスターは 2 分のまま。
+    """
+
+    def setUp(self):
+        self.clock = _FakeClock()
+        for p in (
+            patch.object(sheets_client, "time", self.clock),
+            patch.object(sheets_client.random, "uniform", return_value=1.0),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        throttle = patch.object(sheets_client, "_throttle_sheets_write")
+        self.throttle = throttle.start()
+        self.addCleanup(throttle.stop)
+
+    def _stormy(self, result: dict, timeouts: int):
+        """``timeouts`` 回タイムアウト（1 回 60 秒）してから ``result`` を返す execute。"""
+        outcomes: list = [TimeoutError("The read operation timed out")] * timeouts
+        outcomes.append(result)
+
+        def _execute_once(*args, **kwargs):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                self.clock.now += 60.0
+                raise outcome
+            return outcome
+
+        return MagicMock(side_effect=_execute_once)
+
+    def _service(self, title: str, header: list[str], timeouts: int) -> MagicMock:
+        """タブ一覧・ヘッダー行の読み取りがそれぞれ ``timeouts`` 回タイムアウトする。"""
+        service = MagicMock()
+        spreadsheets = service.spreadsheets.return_value
+        spreadsheets.get.return_value.execute = self._stormy(
+            {"sheets": [{"properties": {"title": title}}]}, timeouts,
+        )
+        values = spreadsheets.values.return_value
+        values.get.return_value.execute = self._stormy({"values": [header]}, timeouts)
+        values.append.return_value.execute.return_value = {}
+        return service
+
+    def test_storm_longer_than_read_budget_is_ridden_out_then_append_succeeds(self):
+        writes = [
+            ("append_output_record", "出力一覧", sheets_client._OUTPUT_HEADER,
+             lambda: sheets_client.append_output_record(
+                 management_number="256-16-0", clinic_name="三浦歯科医院",
+                 person_name="白川 蓮", sample_name="接遇改善", drive_url="url",
+                 spreadsheet_id="sid", sheet_name="出力一覧",
+                 source_file_name="256-16-0【B3】実践事例_接遇改善.pdf",
+             )),
+            ("append_completion_marker", "出力一覧", sheets_client._OUTPUT_HEADER,
+             lambda: sheets_client.append_completion_marker(
+                 spreadsheet_id="sid", sheet_name="出力一覧", summary="成功 1件",
+             )),
+            ("append_clinic_folder_record", "出力一覧_医院",
+             sheets_client._CLINIC_SHEET_HEADER,
+             lambda: sheets_client.append_clinic_folder_record(
+                 clinic_number="256", clinic_name="三浦歯科医院",
+                 clinic_folder_url="url", spreadsheet_id="sid",
+                 sheet_name="出力一覧_医院",
+             )),
+            ("append_team_folder_record", "出力一覧_チーム",
+             sheets_client._TEAM_SHEET_HEADER,
+             lambda: sheets_client.append_team_folder_record(
+                 team_name="A班", team_folder_url="url", spreadsheet_id="sid",
+                 sheet_name="出力一覧_チーム",
+             )),
+            ("append_batch_record", sheets_client.BATCH_STATE_SHEET_NAME,
+             sheets_client._BATCH_STATE_HEADER,
+             lambda: sheets_client.append_batch_record(
+                 "出力一覧", "msgbatch_1", sheets_client.BATCH_STATE_SUBMITTED,
+                 spreadsheet_id="sid",
+             )),
+        ]
+        for name, title, header, write in writes:
+            with self.subTest(name):
+                sheets_client._reset_ensured_sheets_cache()
+                sheets_client.reset_service_cache()
+                self.throttle.reset_mock()
+                started = self.clock.now
+                # 各読み取り: 60 秒のタイムアウト 3 回 + 待ち 4・8・16 秒 → 208 秒で成功
+                service = self._service(title, list(header), timeouts=3)
+
+                with patch.object(
+                    sheets_client, "get_sheets_service", return_value=service,
+                ):
+                    write()  # 2 分の枠なら 2 回目の失敗（経過 124 秒）で送出していた
+
+                spreadsheets = service.spreadsheets.return_value
+                self.assertEqual(spreadsheets.get.return_value.execute.call_count, 4)
+                self.assertEqual(
+                    spreadsheets.values.return_value.get.return_value.execute.call_count,
+                    4,
+                )
+                append = spreadsheets.values.return_value.append
+                append.assert_called_once()
+                self.assertTrue(append.call_args.kwargs["range"].startswith(f"{title}!"))
+                self.assertEqual(self.clock.now - started, 2 * 208)
+                # 準備の読み取りは throttle しない（追記の 1 回だけ）
+                self.assertEqual(self.throttle.call_count, 1)
+
+    def test_master_setup_read_at_run_start_keeps_read_budget(self):
+        """実行開始時の参加者マスター（タブが無ければ作る）は 2 分で諦める。"""
+        service = self._service("参加者マスター", list(sheets_client._MASTER_SHEET_HEADER), 3)
+
+        with patch.object(sheets_client, "get_sheets_service", return_value=service):
+            with self.assertRaises(TimeoutError):
+                sheets_client.read_master_records(
+                    spreadsheet_id="sid", sheet_name="参加者マスター",
+                )
+
         self.assertEqual(
-            meta_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
+            service.spreadsheets.return_value.get.return_value.execute.call_count, 2,
         )
-        values_execute = (
-            service.spreadsheets.return_value.values.return_value.get
-            .return_value.execute
-        )
-        self.assertEqual(
-            values_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
+        self.assertEqual(self.clock.now - 10_000.0, 124.0)  # 60 + 4 + 60
+
+
+class TestEverySheetsCallGoesThroughExecute(unittest.TestCase):
+    """sheets_client の Sheets 呼び出しはすべて ``_execute`` を通る（再試行の漏れなし）。
+
+    すべての ``execute()`` を「奇数回目は 409、偶数回目は成功」にすると、どの
+    呼び出しも 1 回目が 409 になる。``_execute`` を通らない呼び出しが 1 つでも
+    あれば、その 409 がそのまま送出されて失敗する。
+    """
+
+    def setUp(self):
+        self.clock = _FakeClock()
+        for p in (
+            patch.object(sheets_client, "time", self.clock),
+            patch.object(sheets_client, "SPREADSHEET_ID", "sid"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _flaky_service(self, existing_titles: list[str], values_result: dict) -> MagicMock:
+        service = MagicMock()
+        spreadsheets = service.spreadsheets.return_value
+        values = spreadsheets.values.return_value
+        results = {
+            spreadsheets.get: {
+                "sheets": [{"properties": {"title": t}} for t in existing_titles]
+            },
+            spreadsheets.batchUpdate: {},
+            values.get: values_result,
+            values.update: {},
+            values.append: {},
+            values.batchGet: {"valueRanges": [{"values": [["101-01", "三浦歯科"]]}]},
+        }
+        self.execute_mocks = []
+        for method, result in results.items():
+            calls = {"n": 0}
+
+            def _execute_once(*args, _calls=calls, _result=result, **kwargs):
+                self.assertEqual((args, kwargs), ((), {}))  # num_retries なし
+                _calls["n"] += 1
+                if _calls["n"] % 2 == 1:
+                    raise _http_error(409)
+                return _result
+
+            method.return_value.execute.side_effect = _execute_once
+            self.execute_mocks.append(method.return_value.execute)
+        return service
+
+    def test_every_read_and_write_retries_a_409(self):
+        new_tab_calls = [
+            ("append_output_record", lambda: sheets_client.append_output_record(
+                management_number="256-16-0", clinic_name="三浦歯科医院",
+                person_name="白川 蓮", sample_name="接遇改善", drive_url="url",
+                source_file_name="256-16-0【B3】実践事例_接遇改善.pdf",
+            )),
+            ("append_completion_marker", lambda: sheets_client.append_completion_marker(
+                summary="成功 1件 / エラー 0件",
+            )),
+            ("append_batch_record", lambda: sheets_client.append_batch_record(
+                "出力一覧", "msgbatch_1", sheets_client.BATCH_STATE_SUBMITTED,
+            )),
+            ("append_clinic_folder_record", lambda: sheets_client.append_clinic_folder_record(
+                clinic_number="256", clinic_name="三浦歯科医院",
+                clinic_folder_url="url", sheet_name="出力一覧_医院",
+            )),
+            ("append_team_folder_record", lambda: sheets_client.append_team_folder_record(
+                team_name="A班", team_folder_url="url", sheet_name="出力一覧_チーム",
+            )),
+            ("read_master_records(作成あり)", lambda: sheets_client.read_master_records(
+                sheet_name="参加者マスター(新規)",
+            )),
+            ("update_status", lambda: sheets_client.update_status(2, "処理済み")),
+        ]
+        existing_tab_calls = [
+            ("read_records", lambda: sheets_client.read_records()),
+            ("get_processed_management_numbers",
+             lambda: sheets_client.get_processed_management_numbers()),
+            ("get_legacy_management_numbers",
+             lambda: sheets_client.get_legacy_management_numbers()),
+            ("get_recorded_main_destinations",
+             lambda: sheets_client.get_recorded_main_destinations()),
+            ("get_recorded_attachment_names",
+             lambda: sheets_client.get_recorded_attachment_names()),
+            ("get_open_batch_ids", lambda: sheets_client.get_open_batch_ids("出力一覧")),
+            ("get_recorded_clinic_numbers",
+             lambda: sheets_client.get_recorded_clinic_numbers(sheet_name="出力一覧")),
+            ("get_recorded_team_names",
+             lambda: sheets_client.get_recorded_team_names(sheet_name="出力一覧")),
+            ("list_master_sheet_tabs", lambda: sheets_client.list_master_sheet_tabs()),
+            ("read_master_records(作成なし)", lambda: sheets_client.read_master_records(
+                sheet_name="参加者マスター(既存)", create_if_missing=False,
+            )),
+        ]
+        cases = [(name, call, []) for name, call in new_tab_calls] + [
+            (name, call, ["出力一覧", "_バッチ管理", "参加者マスター(既存)"])
+            for name, call in existing_tab_calls
+        ]
+        for name, call, titles in cases:
+            with self.subTest(name):
+                sheets_client._reset_ensured_sheets_cache()
+                sheets_client.reset_service_cache()
+                sheets_client.reset_master_records_cache()
+                with patch.object(
+                    sheets_client, "get_sheets_service",
+                    return_value=self._flaky_service(titles, {}),
+                ):
+                    call()  # 409 が漏れれば HttpError で失敗する
+                executed = sum(m.call_count for m in self.execute_mocks)
+                self.assertGreater(executed, 0)
+                # どの呼び出しも「409 → 成功」の 2 回ずつ
+                for m in self.execute_mocks:
+                    self.assertEqual(m.call_count % 2, 0, name)
+
+
+class TestAppendOutputRecordMemberRows(unittest.TestCase):
+    """チーム事例: メンバーの行と報告者の行を 1 回の values.append で書く。"""
 
     @patch("src.sheets_client.get_sheets_service")
-    def test_append_output_record_passes_num_retries(self, mock_get_service):
-        """``append_output_record`` の values.append に num_retries=5 が渡る。"""
+    def test_members_first_reporter_last_in_one_append(self, mock_get_service):
         service = _build_service_with_sheets(["出力一覧"])
         service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
-            "values": [["管理番号"]]
+            "values": [list(sheets_client._OUTPUT_HEADER)]
         }
         mock_get_service.return_value = service
+        reporter_file = "256-04-11-0【B3】チーム実践_接遇改善.pdf"
 
-        sheets_client.append_output_record(
-            management_number="000001",
-            clinic_name="A",
-            person_name="B",
-            sample_name="x.pdf",
-            drive_url="url",
-            spreadsheet_id="sid",
-            sheet_name="出力一覧",
-            processed_at="2026-05-21",
-        )
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            sheets_client.append_output_record(
+                management_number="256-04-11-0",
+                clinic_name="三浦歯科医院",
+                person_name="白川 蓮",
+                sample_name="接遇改善",
+                drive_url="https://drive/reporter",
+                spreadsheet_id="sid",
+                sheet_name="出力一覧",
+                source_file_name=reporter_file,
+                member_rows=[
+                    {"clinic_name": "佐藤歯科", "person_name": "佐藤 花子",
+                     "sample_name": "【チーム配布】接遇改善", "drive_url": "https://drive/m1"},
+                    {"clinic_name": "鈴木歯科", "person_name": "鈴木 一郎",
+                     "sample_name": "【チーム配布】接遇改善", "drive_url": "https://drive/m2"},
+                ],
+            )
 
-        append_execute = (
-            service.spreadsheets.return_value.values.return_value.append
-            .return_value.execute
+        append = service.spreadsheets.return_value.values.return_value.append
+        append.assert_called_once()
+        self.assertEqual(append.call_args.kwargs["range"], "出力一覧!A:G")
+        rows = append.call_args.kwargs["body"]["values"]
+        self.assertEqual(
+            [row[1:5] for row in rows],
+            [
+                ["佐藤歯科", "佐藤 花子", "【チーム配布】接遇改善", "https://drive/m1"],
+                ["鈴木歯科", "鈴木 一郎", "【チーム配布】接遇改善", "https://drive/m2"],
+                ["三浦歯科医院", "白川 蓮", "接遇改善", "https://drive/reporter"],
+            ],
         )
-        self.assertEqual(append_execute.call_args.kwargs.get("num_retries"), 5)
+        for row in rows:
+            self.assertEqual(len(row), 7)
+            self.assertEqual(row[0], "256-04-11-0")  # 報告者の管理番号
+            self.assertEqual(row[6], reporter_file)  # G 列は報告者の PDF
+        self.assertEqual(len({row[5] for row in rows}), 1)  # 処理日時は共通
+        # ログは 1 行ずつ（氏名・医院名は伏せる）
+        mask = sheets_client.mask_name
+        added = [line for line in logs.output if "出力一覧に追加" in line]
+        self.assertEqual(len(added), 3)
+        self.assertIn(
+            f"(256-04-11-0 / {mask('佐藤歯科')} / {mask('佐藤 花子')} / 【チーム配布】接遇改善)",
+            added[0],
+        )
+        self.assertIn(
+            f"(256-04-11-0 / {mask('三浦歯科医院')} / {mask('白川 蓮')} / 接遇改善)",
+            added[2],
+        )
+        self.assertNotIn("佐藤 花子", "\n".join(logs.output))
 
     @patch("src.sheets_client.get_sheets_service")
-    def test_read_records_passes_num_retries(self, mock_get_service):
-        """``read_records`` の values.get に num_retries が渡る。"""
-        service = MagicMock()
+    def test_without_member_rows_writes_single_row(self, mock_get_service):
+        service = _build_service_with_sheets(["出力一覧"])
         service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
-            "values": [["医院名", "氏名", "メール", "ステータス"]]
+            "values": [list(sheets_client._OUTPUT_HEADER)]
         }
         mock_get_service.return_value = service
 
-        sheets_client.read_records(spreadsheet_id="sid")
-
-        get_execute = (
-            service.spreadsheets.return_value.values.return_value.get
-            .return_value.execute
-        )
-        self.assertEqual(
-            get_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
-
-
+        for member_rows in (None, []):
+            with self.subTest(member_rows=member_rows):
+                sheets_client.append_output_record(
+                    management_number="256-16-0", clinic_name="A", person_name="B",
+                    sample_name="x", drive_url="url", spreadsheet_id="sid",
+                    sheet_name="出力一覧", processed_at="2026-05-17",
+                    member_rows=member_rows,
+                )
+                append = service.spreadsheets.return_value.values.return_value.append
+                self.assertEqual(len(append.call_args.kwargs["body"]["values"]), 1)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -1000,36 +1460,6 @@ class TestReadMasterRecords(unittest.TestCase):
         joined = "\n".join(log_ctx.output)
         self.assertIn("メールアドレス", joined)
         self.assertIn("形式が不正", joined)
-
-    @patch("src.sheets_client.get_sheets_service")
-    def test_passes_num_retries(self, mock_get_service):
-        """全 ``execute()`` に num_retries=GOOGLE_API_NUM_RETRIES が渡る(P-017)。"""
-        service = _build_master_sheet_service(
-            ["参加者マスター"],
-            [
-                ["管理番号", "医院名", "参加者名", "申し込み会場", "メールアドレス", "所属チーム"],
-                ["101-01", "三浦歯科", "白川 蓮", "東京会場", "ren@example.com"],
-            ],
-        )
-        mock_get_service.return_value = service
-
-        sheets_client.read_master_records(
-            spreadsheet_id="sid", sheet_name="参加者マスター",
-        )
-
-        meta_execute = service.spreadsheets.return_value.get.return_value.execute
-        self.assertEqual(
-            meta_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
-        values_execute = (
-            service.spreadsheets.return_value.values.return_value.get
-            .return_value.execute
-        )
-        self.assertEqual(
-            values_execute.call_args.kwargs.get("num_retries"),
-            sheets_client.GOOGLE_API_NUM_RETRIES,
-        )
 
     @patch("src.sheets_client.get_sheets_service")
     def test_uses_default_sheet_name_when_omitted(self, mock_get_service):
@@ -1726,23 +2156,6 @@ class TestAppendCompletionMarker(unittest.TestCase):
         self.assertEqual(row[3:], ["", "", ""])
 
     @patch("src.sheets_client.get_sheets_service")
-    def test_passes_num_retries(self, mock_get_service):
-        service = _build_service_with_sheets(["出力一覧"])
-        service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
-            "values": [["管理番号"]]
-        }
-        mock_get_service.return_value = service
-
-        sheets_client.append_completion_marker(
-            spreadsheet_id="sid",
-            sheet_name="出力一覧",
-            completed_at="2026-05-29 04:30:00",
-        )
-
-        append_call = service.spreadsheets.return_value.values.return_value.append.return_value.execute.call_args
-        self.assertEqual(append_call.kwargs["num_retries"], 5)
-
-    @patch("src.sheets_client.get_sheets_service")
     def test_raises_when_spreadsheet_id_missing(self, mock_get_service):
         with patch("src.sheets_client.SPREADSHEET_ID", ""):
             with self.assertRaises(ValueError):
@@ -1809,9 +2222,8 @@ class TestListMasterSheetTabs(unittest.TestCase):
             batch_get.call_args.kwargs["ranges"],
             ["'参加者マスター(新人育成塾)'!A2:B", "'参加者マスター(O''Brien塾)'!A2:B"],
         )
-        self.assertEqual(
-            batch_get.return_value.execute.call_args.kwargs["num_retries"], 5,
-        )
+        # 再試行は _execute が持つ（googleapiclient の num_retries は渡さない）
+        batch_get.return_value.execute.assert_called_once_with()
 
     @patch("src.sheets_client.get_sheets_service")
     def test_header_only_and_blank_rows_count_as_zero(self, mock_get_service):
@@ -1845,15 +2257,6 @@ class TestListMasterSheetTabs(unittest.TestCase):
         self.assertEqual(sheets_client.list_master_sheet_tabs("ssid"), {})
         service.spreadsheets.return_value.values.return_value.batchGet\
             .assert_not_called()
-
-    @patch("src.sheets_client.get_sheets_service")
-    def test_uses_num_retries_on_metadata_call(self, mock_get_service):
-        """Sheets metadata 取得も他の API 同様に一過性エラーをリトライする。"""
-        service = self._service([])
-        mock_get_service.return_value = service
-        sheets_client.list_master_sheet_tabs("ssid")
-        execute_call = service.spreadsheets.return_value.get.return_value.execute
-        self.assertEqual(execute_call.call_args.kwargs["num_retries"], 5)
 
     @patch("src.sheets_client.get_sheets_service")
     def test_raises_when_spreadsheet_id_missing(self, mock_get_service):
@@ -2061,7 +2464,8 @@ class TestBatchStateRecords(unittest.TestCase):
         self.assertEqual(row[1], "出力A")
         self.assertEqual(row[2], "msgbatch_9")
         self.assertEqual(row[3], "投入済み")
-        mock_throttle.assert_called_once()
+        # 書き込みは 1 回ずつ throttle する（ヘッダーが空なのでヘッダー書き込み + 追記）
+        self.assertEqual(mock_throttle.call_count, 2)
 
 
 class TestGetRecordedAttachmentNames(unittest.TestCase):

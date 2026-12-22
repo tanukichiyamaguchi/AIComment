@@ -892,6 +892,11 @@ class ClinicFolderRecorder:
     記録済み医院番号を実行開始時（コンストラクタ）に 1 回スナップショットし、
     同一実行内で記録した医院番号も追跡して、両方に無い医院だけ追記する
     （同一医院をシートに重複追加しない）。
+
+    この行は医院フォルダの URL の一覧（索引）にすぎないため、追記に失敗しても
+    PDF の処理はエラーにしない（ERROR ログに手で追加する行を出す）。記録済みに
+    しないので、同じ実行で同じ医院の PDF を後で処理するときに再び追記を試みる。
+    Google の認証切れ（``RefreshError``）だけはラン全体の停止のため送出する（P-024）。
     """
 
     def __init__(self, sheets_module: Any, output_sheet_name: str) -> None:
@@ -915,12 +920,25 @@ class ClinicFolderRecorder:
         clinic_folder_url = (
             f"https://drive.google.com/drive/folders/{clinic_folder_id}"
         )
-        self._sheets.append_clinic_folder_record(
-            clinic_number=clinic_number,
-            clinic_name=clinic_name,
-            clinic_folder_url=clinic_folder_url,
-            sheet_name=self.clinic_sheet_name,
-        )
+        try:
+            self._sheets.append_clinic_folder_record(
+                clinic_number=clinic_number,
+                clinic_name=clinic_name,
+                clinic_folder_url=clinic_folder_url,
+                sheet_name=self.clinic_sheet_name,
+            )
+        except RefreshError:
+            raise
+        except Exception as e:
+            setup_logging().error(
+                f"医院フォルダURLシート「{self.clinic_sheet_name}」への記録に失敗しました"
+                f"（PDF の処理は続けます。同じ医院の PDF をこの後で処理するときに"
+                f"もう一度記録を試みます）。記録されないままなら、このシートに 1 行"
+                f"手で追加してください: 医院番号 {clinic_number} / 医院名"
+                f"（{mask_name(clinic_name)}。正しい表記は URL 先のフォルダ名で確認）"
+                f" / {clinic_folder_url} 原因: {e}"
+            )
+            return
         self._recorded_this_run.add(clinic_number)
 
 
@@ -932,7 +950,8 @@ class TeamFolderRecorder:
     追跡して、両方に無いチームだけ追記する（同一チームをシートに重複追加
     しない）。チーム名は全角/半角・空白の表記揺れを吸収するため、比較は
     ``normalize_name_for_match`` の正規化キーで行う（``find_team_members``
-    と同じ思想）。シートに書く値は元の表記のまま。
+    と同じ思想）。シートに書く値は元の表記のまま。追記の失敗の扱いも
+    ``ClinicFolderRecorder`` と同じ（ERROR ログのみ・``RefreshError`` は送出）。
     """
 
     def __init__(self, sheets_module: Any, output_sheet_name: str) -> None:
@@ -958,11 +977,23 @@ class TeamFolderRecorder:
         team_folder_url = (
             f"https://drive.google.com/drive/folders/{team_folder_id}"
         )
-        self._sheets.append_team_folder_record(
-            team_name=team_name,
-            team_folder_url=team_folder_url,
-            sheet_name=self.team_sheet_name,
-        )
+        try:
+            self._sheets.append_team_folder_record(
+                team_name=team_name,
+                team_folder_url=team_folder_url,
+                sheet_name=self.team_sheet_name,
+            )
+        except RefreshError:
+            raise
+        except Exception as e:
+            setup_logging().error(
+                f"チームフォルダURLシート「{self.team_sheet_name}」への記録に失敗しました"
+                f"（PDF の処理は続けます。同じチームの PDF をこの後で処理するときに"
+                f"もう一度記録を試みます）。記録されないままなら、このシートに 1 行"
+                f"手で追加してください: チーム名（{mask_name(team_name)}。正しい表記は"
+                f" URL 先のフォルダ名で確認）/ {team_folder_url} 原因: {e}"
+            )
+            return
         self._recorded_this_run.add(key)
 
 
