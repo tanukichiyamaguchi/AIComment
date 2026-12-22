@@ -29,6 +29,7 @@ import shutil
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -697,6 +698,10 @@ def step2_submit_batch(
 # 投入済みバッチは ``_バッチ管理`` タブに記録済みなので、次の ``step=all``
 # 再実行が自動で回収から再開する（再投入・二重課金なし）。
 _DEFAULT_POLL_MAX_WAIT_SECONDS = 5 * 60 * 60
+
+# Anthropic が Batch の結果を保持する期間（作成から 29 日）。未回収のバッチが
+# 見つからないとき、これより新しければ「期限切れ」とは決めつけない。
+_BATCH_RESULTS_RETENTION = timedelta(days=29)
 
 # ポーリング残量計算の最小フロア（秒）。deadline を過ぎていても 0 を渡すと
 # ポーリングが一度も試行されずに即タイムアウトしてしまうため、最低 60 秒は
@@ -1630,9 +1635,12 @@ def _resume_open_batches(
 
     - バッチがまだ処理中 → ``step3`` のポーリングで待つ（タイムアウト時は
       非ゼロ終了し、次回実行が再び回収から再開する）
-    - バッチが Anthropic 側に見つからない（削除・API キーのワークスペース変更
-      等）→ ``期限切れ`` として記録し、警告を表示して先へ進む（該当分は
-      再投入対象に戻る）
+    - バッチが Anthropic 側に見つからない:
+        - 投入から結果の保持期間（29 日）を過ぎている → ``期限切れ`` として
+          記録し、警告を表示して先へ進む（該当分は再投入対象に戻る）
+        - 保持期間内（または投入日時が分からない）→ 何も記録せずに停止する。
+          API キーを別のワークスペースのものに変えた等で、まだ回収できる結果を
+          捨てて投入し直す（二重課金）ことを防ぐ
     - ``_バッチ管理`` タブの読み取り失敗 → 停止する（「未回収なし」とみなして
       続けると、未回収バッチの item を再投入して二重課金になり得るため）
     """
@@ -1657,14 +1665,35 @@ def _resume_open_batches(
                 step3_wait_and_get_results(bid, max_wait=remaining)
             )
             consumed.append(bid)
-        except anthropic.NotFoundError:
+        except anthropic.NotFoundError as e:
+            submitted_at = sheets_client.get_batch_submitted_at(
+                profile.output_sheet_name, bid,
+            )
+            if (
+                submitted_at is None
+                or datetime.now() - submitted_at < _BATCH_RESULTS_RETENTION
+            ):
+                when = (
+                    f"{submitted_at:%Y-%m-%d} に投入" if submitted_at
+                    else "投入日時不明"
+                )
+                raise BatchStateError(
+                    f"未回収のバッチ {bid}（{when}）が Anthropic 側に見つかりません。"
+                    f"結果の保持期間（29 日）内のバッチが見つからないのは、"
+                    f"ANTHROPIC_API_KEY が別のワークスペースのキーに変わった場合など"
+                    f"です。元のキーに戻して同じ設定で再実行すると、投入し直さずに"
+                    f"結果を回収します（二重に支払わないよう、このまま投入し直す"
+                    f"ことはしません）。バッチを削除した等で回収できないと分かって"
+                    f"いる場合は、スプレッドシートの「{sheets_client.BATCH_STATE_SHEET_NAME}」"
+                    f"タブに「（今の日時） / {profile.output_sheet_name} / {bid} / "
+                    f"{sheets_client.BATCH_STATE_EXPIRED}」の 4 列の行を追加してから"
+                    f"再実行してください。"
+                ) from e
             report_warning(
-                "未回収のバッチが見つからないため、処理し直します",
-                f"バッチ {bid} が Anthropic 側に見つかりません（削除された、"
-                f"ANTHROPIC_API_KEY が別のワークスペースのキーに変わった等）。"
-                f"回収できないものとして記録し、未処理分はこの後の通常フローで"
-                f"投入し直します。API キーを変えたばかりなら、元のワークスペースの"
-                f"キーに戻すと、次回からは回収できる分を二重に支払わずに済みます。",
+                "保持期間を過ぎた未回収のバッチを処理し直します",
+                f"バッチ {bid}（{submitted_at:%Y-%m-%d} に投入）は、結果の保持期間"
+                f"（29 日）を過ぎて回収できません。回収できないものとして記録し、"
+                f"未処理分はこの後の通常フローで投入し直します。",
                 logger,
             )
             try:

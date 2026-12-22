@@ -1038,23 +1038,17 @@ def append_batch_record(
     )
 
 
-def get_open_batch_ids(
+def _batch_state_rows(
     target_sheet_name: str,
-    spreadsheet_id: str | None = None,
-) -> list[str]:
-    """未回収（投入済みだが回収完了/期限切れ記録が無い）バッチ ID を返す。
-
-    ``step=all`` 実行の冒頭で呼び、未回収バッチがあれば **再投入せず** 結果
-    回収から再開する（二重課金防止）。判定は append-only ログの集約:
-    同じバッチ ID に ``回収完了`` / ``期限切れ`` 行が 1 つでもあれば closed。
+    spreadsheet_id: str | None,
+) -> list[tuple[str, str, str]]:
+    """``_バッチ管理`` タブのうち ``target_sheet_name`` の行を
+    ``(記録日時, バッチID, 状態)`` で返す（記録順）。タブ未作成なら空リスト。
 
     読み取りの再試行は書き込みと同じ枠（``_SHEETS_WRITE_RETRY_BUDGET_S``）:
     読めずに未回収バッチを見落とすと再投入（二重課金）になるため、通常の読み取り
     の 2 分では諦めない。枠を過ぎても読めなければ例外を送出する（空リストを
     返して「未回収なし」に見せることはしない）。
-
-    Returns:
-        未回収バッチ ID のリスト（投入記録の出現順）。シート未作成なら空。
     """
     spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
     if not spreadsheet_id:
@@ -1072,21 +1066,41 @@ def get_open_batch_ids(
         spreadsheetId=spreadsheet_id,
         range=_range(BATCH_STATE_SHEET_NAME, "A2:D"),
     ), budget_s=_SHEETS_WRITE_RETRY_BUDGET_S)
-    rows = result.get("values", [])
 
+    rows: list[tuple[str, str, str]] = []
+    for row in result.get("values", []):
+        # 列: [記録日時, 対象シート, バッチID, 状態]
+        if len(row) < 4:
+            continue
+        recorded_at, target, batch_id, status = (str(c).strip() for c in row[:4])
+        if target == target_sheet_name and batch_id:
+            rows.append((recorded_at, batch_id, status))
+    return rows
+
+
+def get_open_batch_ids(
+    target_sheet_name: str,
+    spreadsheet_id: str | None = None,
+) -> list[str]:
+    """未回収（投入済みだが回収完了/期限切れ記録が無い）バッチ ID を返す。
+
+    ``step=all`` 実行の冒頭で呼び、未回収バッチがあれば **再投入せず** 結果
+    回収から再開する（二重課金防止）。判定は append-only ログの集約:
+    同じバッチ ID に ``回収完了`` / ``期限切れ`` 行が 1 つでもあれば closed。
+    読み取りの再試行は書き込みと同じ枠（``_batch_state_rows``）。
+
+    Returns:
+        未回収バッチ ID のリスト（投入記録の出現順）。シート未作成なら空。
+    """
     # 挿入順を保持する重複除去キーとして dict を使う（Python 3.7+ の dict は
     # 挿入順を保持する）。以前は list + ``not in``（線形探索）で、append-only
     # ログが年単位で増え続けると重複チェックが O(n²) になっていた
     # （``_バッチ管理`` タブは行を削除しない設計のため行数は増加し続ける）。
     submitted: dict[str, None] = {}
     closed: set[str] = set()
-    for row in rows:
-        # 列: [記録日時, 対象シート, バッチID, 状態]
-        if len(row) < 4:
-            continue
-        target, batch_id, status = row[1].strip(), row[2].strip(), row[3].strip()
-        if target != target_sheet_name or not batch_id:
-            continue
+    for _recorded_at, batch_id, status in _batch_state_rows(
+        target_sheet_name, spreadsheet_id,
+    ):
         if status == BATCH_STATE_SUBMITTED:
             submitted.setdefault(batch_id, None)
         elif status in (BATCH_STATE_DONE, BATCH_STATE_EXPIRED):
@@ -1098,6 +1112,28 @@ def get_open_batch_ids(
             f"Sheets: 未回収バッチを検出 ({target_sheet_name}): {open_ids}"
         )
     return open_ids
+
+
+def get_batch_submitted_at(
+    target_sheet_name: str,
+    batch_id: str,
+    spreadsheet_id: str | None = None,
+) -> datetime | None:
+    """``_バッチ管理`` に記録された、そのバッチの投入日時（最初の「投入済み」行）。
+
+    記録日時は ``append_batch_record`` が書いた ``%Y-%m-%d %H:%M:%S``（実行環境の
+    時刻）。行が無い・読めない形式なら None（呼び出し側は「新しいかもしれない」
+    として安全側に扱う）。
+    """
+    for recorded_at, bid, status in _batch_state_rows(
+        target_sheet_name, spreadsheet_id,
+    ):
+        if bid == batch_id and status == BATCH_STATE_SUBMITTED:
+            try:
+                return datetime.strptime(recorded_at, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+    return None
 
 
 def get_recorded_clinic_numbers(

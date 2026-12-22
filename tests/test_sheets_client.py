@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+from datetime import datetime
 import ssl
 import unittest
 from collections.abc import Callable
@@ -2766,6 +2767,39 @@ class TestBatchStateRecords(unittest.TestCase):
             sheets_client.get_open_batch_ids("出力A", spreadsheet_id="ssid"),
             [],
         )
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_submitted_at_is_the_first_submitted_row_of_the_target(
+        self, mock_get_service,
+    ):
+        """投入日時は、その出力シートのそのバッチの最初の「投入済み」行の記録日時。"""
+        mock_get_service.return_value = self._service_with_state_rows([
+            ["2026-01-02 08:00:00", "出力B", "msgbatch_1", "投入済み"],
+            ["2026-01-05 09:30:00", "出力A", "msgbatch_1", "投入済み"],
+            ["2026-01-06 10:00:00", "出力A", "msgbatch_1", "投入済み"],
+        ])
+        self.assertEqual(
+            sheets_client.get_batch_submitted_at(
+                "出力A", "msgbatch_1", spreadsheet_id="ssid",
+            ),
+            datetime(2026, 1, 5, 9, 30),
+        )
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_submitted_at_is_none_when_unknown(self, mock_get_service):
+        """記録が無い・日時の形式が読めないときは None（呼び出し側が安全側に扱う）。"""
+        cases = {
+            "記録なし": [["2026-01-05 09:30:00", "出力A", "msgbatch_9", "投入済み"]],
+            "形式が違う": [["2026/01/05", "出力A", "msgbatch_1", "投入済み"]],
+            "回収完了の行だけ": [["2026-01-05 09:30:00", "出力A", "msgbatch_1", "回収完了"]],
+        }
+        for label, rows in cases.items():
+            with self.subTest(label):
+                mock_get_service.return_value = self._service_with_state_rows(rows)
+                sheets_client.reset_service_cache()
+                self.assertIsNone(sheets_client.get_batch_submitted_at(
+                    "出力A", "msgbatch_1", spreadsheet_id="ssid",
+                ))
 
     @patch("src.sheets_client._throttle_sheets_write")
     @patch("src.sheets_client.get_sheets_service")

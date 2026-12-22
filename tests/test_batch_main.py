@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -2329,6 +2330,9 @@ class TestBatchResumeOpenBatches(unittest.TestCase):
         import anthropic as _anthropic
         import httpx as _httpx
         mock_sheets.get_open_batch_ids.return_value = ["msgbatch_gone"]
+        mock_sheets.get_batch_submitted_at.return_value = (
+            datetime.now() - timedelta(days=30)
+        )
         mock_sheets.BATCH_STATE_EXPIRED = "期限切れ(結果喪失)"
         request = _httpx.Request("GET", "https://api.anthropic.com")
         response = _httpx.Response(404, request=request)
@@ -4494,20 +4498,65 @@ class TestResumeNotFoundAndListMode(unittest.TestCase):
     @patch("src.batch_main.step4_generate_pdfs")
     @patch("src.batch_main.step3_wait_and_get_results")
     @patch("src.batch_main.sheets_client")
-    def test_missing_batch_is_shown_in_the_run_summary(
+    def test_expired_batch_is_shown_in_the_run_summary(
         self, mock_sheets, mock_step3, mock_step4, mock_mark, mock_warn,
     ):
-        """回収できないバッチ（404）は実行画面にも警告を出す（API キーを別の
-        ワークスペースのものに変えた場合などに気づけるように）。"""
+        """保持期間を過ぎて回収できないバッチは、処理し直すことを実行画面にも出す。"""
         mock_sheets.get_open_batch_ids.return_value = ["msgbatch_gone"]
-        request = httpx.Request("GET", "https://api.anthropic.com")
-        mock_step3.side_effect = anthropic.NotFoundError(
-            "not found", response=httpx.Response(404, request=request), body=None,
-        )
-        batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
+        mock_sheets.get_batch_submitted_at.return_value = datetime(2026, 1, 5, 9, 0)
+        mock_step3.side_effect = _not_found_error()
+        with patch("src.batch_main.datetime") as mock_dt:
+            mock_dt.now.return_value = datetime(2026, 2, 4, 9, 0)  # 30 日後
+            batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
         mock_warn.assert_called_once()
         self.assertIn("msgbatch_gone", mock_warn.call_args.args[1])
-        self.assertIn("ANTHROPIC_API_KEY", mock_warn.call_args.args[1])
+        self.assertIn("2026-01-05", mock_warn.call_args.args[1])
+        mock_sheets.append_batch_record.assert_called_once()
+
+    @patch("src.batch_main._mark_batches_done")
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main.step3_wait_and_get_results")
+    @patch("src.batch_main.sheets_client")
+    def test_missing_batch_within_retention_stops_without_recording(
+        self, mock_sheets, mock_step3, mock_step4, mock_mark,
+    ):
+        """保持期間（29 日）内のバッチが見つからない（API キーのワークスペースを
+        変えた等）なら、期限切れと記録して投入し直さず、理由と対処を示して止める。
+        記録すると、まだ回収できる結果を捨てて二重に支払うことになる。"""
+        mock_sheets.get_open_batch_ids.return_value = ["msgbatch_a", "msgbatch_b"]
+        mock_sheets.get_batch_submitted_at.return_value = datetime(2026, 1, 5, 9, 0)
+        mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
+        mock_sheets.BATCH_STATE_EXPIRED = "期限切れ(結果喪失)"
+        mock_step3.side_effect = _not_found_error()
+        with patch("src.batch_main.datetime") as mock_dt, \
+                self.assertRaises(batch_main.BatchStateError) as ctx:
+            mock_dt.now.return_value = datetime(2026, 1, 20, 9, 0)  # 15 日後
+            batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
+        message = str(ctx.exception)
+        self.assertIn("msgbatch_a", message)
+        self.assertIn("ANTHROPIC_API_KEY", message)
+        self.assertIn("_バッチ管理", message)
+        mock_sheets.append_batch_record.assert_not_called()
+        mock_step4.assert_not_called()
+        mock_mark.assert_not_called()
+        # 1 件目で止まり、2 件目の回収には進まない
+        self.assertEqual(mock_step3.call_count, 1)
+
+    @patch("src.batch_main._mark_batches_done")
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main.step3_wait_and_get_results")
+    @patch("src.batch_main.sheets_client")
+    def test_missing_batch_with_unknown_submission_time_stops(
+        self, mock_sheets, mock_step3, mock_step4, mock_mark,
+    ):
+        """投入日時が分からない（記録の形式が読めない等）ときも安全側に止める。"""
+        mock_sheets.get_open_batch_ids.return_value = ["msgbatch_a"]
+        mock_sheets.get_batch_submitted_at.return_value = None
+        mock_step3.side_effect = _not_found_error()
+        with self.assertRaises(batch_main.BatchStateError) as ctx:
+            batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
+        self.assertIn("投入日時不明", str(ctx.exception))
+        mock_sheets.append_batch_record.assert_not_called()
 
     @patch("src.batch_main.discover.handle_list_mode")
     def test_quoted_list_keyword_runs_list_mode(self, mock_list):
