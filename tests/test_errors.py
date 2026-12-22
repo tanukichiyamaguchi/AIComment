@@ -10,7 +10,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import httplib2
 from google.auth.exceptions import RefreshError
+from googleapiclient.errors import HttpError
 
 from src import errors, run_common
 from src.comment_generator import PermanentRunFailureError
@@ -215,6 +217,44 @@ class TestFatalErrorsReported(unittest.TestCase):
         )
         self.assertNotIn("drive-id-1AbCdEf", gh.summary_text)
         self.assertNotIn("https://", gh.summary_text)
+
+    def test_operator_error_subclass_sets_its_own_title(self):
+        """停止の性質が入力・設定の誤りでないもの（Batch の処理待ち等）は見出しを変える。"""
+
+        class _StillRunning(OperatorError):
+            title = "Batch の処理が終わらないため中断しました"
+
+        raised, gh = self._raise_inside(_StillRunning("しばらくして再実行してください"))
+        self.assertIsInstance(raised, SystemExit)
+        self.assertIn(
+            "::error title=Batch の処理が終わらないため中断しました::"
+            "しばらくして再実行してください",
+            gh.stdout.getvalue(),
+        )
+
+    def test_transient_google_error_is_not_reported_as_a_bug(self):
+        """再試行の時間内に回復しなかった Google 側の一時障害は「開発担当に連絡」と
+        案内せず、時間をおいた再実行を案内する（Traceback はログに残す）。"""
+        original = HttpError(
+            httplib2.Response({"status": "503"}), b'{"error": {"message": "unavailable"}}',
+        )
+        raised, gh = self._raise_inside(original)
+        self.assertIs(raised, original)
+        out = gh.stdout.getvalue()
+        self.assertIn("::error title=Google に接続できず停止しました（一時的な障害）::", out)
+        self.assertNotIn("開発担当", out)
+        self.assertIn("再実行してください", gh.summary_text)
+        self.assertNotIn("HttpError", gh.summary_text)
+
+    def test_google_auth_halt_keeps_the_refresh_error_as_cause(self):
+        """メインの処理ループで Google 認証が切れたときの停止例外（Batch / 通常モード共通）。"""
+        cause = RefreshError("invalid_grant")
+        halt = run_common.google_auth_halt(cause)
+        self.assertIsInstance(halt, PermanentRunFailureError)
+        self.assertIs(halt.__cause__, cause)
+        self.assertIn("GOOGLE_OAUTH_TOKEN_JSON", str(halt))
+        raised, gh = self._raise_inside(halt)
+        self.assertIn("Google の認証が切れたため停止しました", gh.stdout.getvalue())
 
     def test_unexpected_error_annotation_is_first_line_up_to_300_chars(self):
         raised, gh = self._raise_inside(RuntimeError("x" * 500 + "\n2 行目"))

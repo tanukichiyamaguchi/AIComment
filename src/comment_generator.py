@@ -584,6 +584,11 @@ _MIN_COMMENT_CHARS = 100
 _UNUSABLE_STOP_REASONS = ("max_tokens", "refusal")
 
 
+def is_usable_comment(comment: str) -> bool:
+    """コメントが出荷できる長さか（出力ゲートの文字数条件。空・極端に短いものは不可）。"""
+    return len(comment) >= _MIN_COMMENT_CHARS
+
+
 def _parse_extraction(text: str, *, context: str = "") -> dict[str, str]:
     """JSONテキストをパースし、必須フィールドを文字列として補完する。
 
@@ -718,7 +723,7 @@ def generate_comment_with_metadata(
                 raise ValueError("API応答が空です")
 
             data = _parse_extraction(text_blocks[0].text, context=pdf_filename)
-            if len(data["comment"]) < _MIN_COMMENT_CHARS:
+            if not is_usable_comment(data["comment"]):
                 # 引用符によるフィールドずれ等の壊れた出力。出荷せず再生成する。
                 logger.warning(
                     f"コメントが空または規定より極端に短い: "
@@ -1002,7 +1007,7 @@ def get_batch_results(
             failed_ids.append(custom_id)
             continue
 
-        if len(data["comment"]) < _MIN_COMMENT_CHARS:
+        if not is_usable_comment(data["comment"]):
             logger.warning(
                 f"Batch結果のコメントが空または規定より極端に短い: {custom_id} "
                 f"({len(data['comment'])}文字)"

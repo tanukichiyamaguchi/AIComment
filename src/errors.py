@@ -20,7 +20,13 @@ import os
 
 
 class OperatorError(Exception):
-    """運用者・管理者が対処できる既知の停止条件（メッセージは非エンジニア向け）。"""
+    """運用者・管理者が対処できる既知の停止条件（メッセージは非エンジニア向け）。
+
+    ``title`` は実行画面の赤枠（注記）の見出し。停止の性質が「入力・設定の
+    誤り」でないもの（例: Batch の処理待ち）はサブクラスで上書きする。
+    """
+
+    title = "実行を中止しました（入力・設定の確認が必要です）"
 
 
 class OperatorInputError(OperatorError, ValueError):

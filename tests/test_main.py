@@ -2368,12 +2368,17 @@ class TestManagementNumberRoutingE2E(unittest.TestCase):
             return real_mkdtemp(*args, **kwargs)
 
         with patch("src.main.tempfile.mkdtemp", side_effect=_fake):
-            with self.assertRaises(_RefreshError):
+            with self.assertRaises(PermanentRunFailureError) as ctx:
                 main_module.run(test_count=0, profile_name="jissen_default")
 
+        # Google トークンの案内を出せるよう、元の RefreshError を原因に持つ
+        self.assertIsInstance(ctx.exception.__cause__, _RefreshError)
         # 2 件目の添付資料には進まない（同じ失敗を繰り返さない）
         self.assertEqual(self.drive.download_pdf.call_count, 2)
         self.assertFalse(session_dir.exists())
+        # シート上でも停止が分かる「中止」マーカー（メインのループと同じ）
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertTrue(marker.startswith("中止（残高/認証/権限エラー）"), marker)
 
 
 class TestMainImageOnlyPdfs(unittest.TestCase):
@@ -3232,6 +3237,16 @@ class TestRunPreflightStops(unittest.TestCase):
         mock_sheets_client.append_completion_marker.assert_not_called()
         mock_sheets_client.append_output_record.assert_not_called()
         mock_sheets_client.read_master_records.assert_not_called()
+
+
+
+class TestListModeKeyword(unittest.TestCase):
+
+    @patch("src.main.discover.handle_list_mode")
+    def test_quoted_list_keyword_runs_list_mode(self, mock_list):
+        """入力欄の説明どおり引用符付きで "__list__" と入れても一覧モードになる。"""
+        main_module.run(target_folder=' "__list__" ')
+        mock_list.assert_called_once()
 
 
 if __name__ == "__main__":

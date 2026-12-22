@@ -99,7 +99,7 @@ def run(
     logger = setup_logging()
     logger.info("=== じっせん君コメントシステム（通常モード）開始 ===")
 
-    if target_folder == "__list__":
+    if target_folder and discover.clean_cli_text(target_folder) == "__list__":
         discover.handle_list_mode(logger)
         return
 
@@ -490,13 +490,7 @@ def run(
                 # Google 認証の恒久失敗（OAuth トークン失効/取り消し）。Anthropic の
                 # 恒久エラーと同様、以降の全 PDF も必ず失敗するため即停止する
                 # （per-item fail-soft で数百件のエラーログを乱立させない）。
-                run_halted = PermanentRunFailureError(
-                    f"Google 認証エラー（OAuth トークン失効の可能性）: {e}。"
-                    f"GOOGLE_OAUTH_TOKEN_JSON を再発行して再実行してください。"
-                )
-                # 元の RefreshError を残す（main() の停止理由表示が Anthropic
-                # ではなく Google トークンの案内を出せるように）。
-                run_halted.__cause__ = e
+                run_halted = run_common.google_auth_halt(e)
                 logger.error(str(run_halted))
                 break
 
@@ -555,24 +549,30 @@ def run(
                 continue
 
             clinic_number, clinic_name, person_name, authoritative = resolved
-            run_common.passthrough_attachment(
-                drive_module=drive_client,
-                sheets_module=sheets_client,
-                logger=logger,
-                stats=stats,
-                collect_draft=_collect_draft_item,
-                file_id=file_id,
-                file_name=file_name,
-                mgmt_num=mgmt_num,
-                clinic_number=clinic_number,
-                clinic_name=clinic_name,
-                person_name=person_name,
-                output_folder_id=cfg.output_folder_id,
-                output_sheet_name=cfg.output_sheet_name,
-                session_outputs_dir=session_outputs_dir,
-                # マスター由来の確定名なら既存フォルダ名の同期を許可
-                clinic_name_authoritative=authoritative,
-            )
+            try:
+                run_common.passthrough_attachment(
+                    drive_module=drive_client,
+                    sheets_module=sheets_client,
+                    logger=logger,
+                    stats=stats,
+                    collect_draft=_collect_draft_item,
+                    file_id=file_id,
+                    file_name=file_name,
+                    mgmt_num=mgmt_num,
+                    clinic_number=clinic_number,
+                    clinic_name=clinic_name,
+                    person_name=person_name,
+                    output_folder_id=cfg.output_folder_id,
+                    output_sheet_name=cfg.output_sheet_name,
+                    session_outputs_dir=session_outputs_dir,
+                    # マスター由来の確定名なら既存フォルダ名の同期を許可
+                    clinic_name_authoritative=authoritative,
+                )
+            except RefreshError as e:
+                # メインのループと同じく、中止マーカーを書いてから停止する。
+                run_halted = run_common.google_auth_halt(e)
+                logger.error(str(run_halted))
+                break
             # ドラフト OFF なら添付コピーの一時ファイルも逐次削除
             # （ディスク滞留防止）。
             if not keep_outputs:

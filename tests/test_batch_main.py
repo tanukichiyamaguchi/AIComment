@@ -1677,6 +1677,7 @@ class TestBatchFailFastOnPermanentError(unittest.TestCase):
         with self.assertRaises(PermanentRunFailureError):
             batch_main.step2_submit_batch(items)
 
+    @patch("src.batch_main._resume_open_batches")
     @patch("src.batch_main.step4_generate_pdfs")
     @patch("src.batch_main.step3_wait_and_get_results")
     @patch("src.batch_main.step2_submit_batch")
@@ -1689,6 +1690,7 @@ class TestBatchFailFastOnPermanentError(unittest.TestCase):
         mock_step2,
         mock_step3,
         mock_step4,
+        mock_resume,
     ):
         """``run(step="all")`` は submit の恒久エラーで停止し、step3/step4 を
         呼ばない（無駄に結果取得 / PDF 生成へ進まない）。"""
@@ -2304,13 +2306,16 @@ class TestBatchResumeOpenBatches(unittest.TestCase):
     @patch("src.batch_main.step4_generate_pdfs")
     @patch("src.batch_main.step3_wait_and_get_results")
     @patch("src.batch_main.sheets_client")
-    def test_state_read_failure_falls_back_to_normal_run(
+    def test_state_read_failure_stops_the_run(
         self, mock_sheets, mock_step3, mock_step4, mock_mark,
     ):
-        """``_バッチ管理`` 読み取り失敗は fail-soft（新規実行として続行）。"""
+        """``_バッチ管理`` の読み取り失敗で「未回収なし」とみなして続けない
+        （続けると step1 が未回収バッチの item を再投入し、二重課金になり得る）。"""
         mock_sheets.get_open_batch_ids.side_effect = RuntimeError("Sheets down")
-        batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
+        with self.assertRaises(RuntimeError):
+            batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
         mock_step3.assert_not_called()
+        mock_step4.assert_not_called()
 
     @patch("src.batch_main._mark_batches_done")
     @patch("src.batch_main.step4_generate_pdfs")
@@ -2802,14 +2807,18 @@ class TestBatchManagementNumberRoutingE2E(unittest.TestCase):
             b"%PDF-1.4 fake", _RefreshError("invalid_grant"),
         ]
 
-        with self.assertRaises(_RefreshError):
+        with self.assertRaises(PermanentRunFailureError) as ctx:
             batch_main.step4_generate_pdfs(
                 _make_profile(),
                 results=self._results(("A歯科", "甲 太郎")),
                 items=_make_batch_items([self.MAIN_A]),
             )
 
+        # Google トークンの案内を出せるよう、元の RefreshError を原因に持つ
+        self.assertIsInstance(ctx.exception.__cause__, _RefreshError)
         self.assertEqual(self.drive.download_pdf.call_count, 2)
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertTrue(marker.startswith("中止（残高/認証/権限エラー）"), marker)
 
 
 class TestStep1LegacyProcessedRows(unittest.TestCase):
@@ -3145,26 +3154,52 @@ class TestLongRunHardening(unittest.TestCase):
     def test_corrupt_attachments_json_raises_clear_error_and_cleans_tempdir(
         self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
     ):
-        """壊れた batch_attachments.json → 復旧手順つき RuntimeError。
-        かつ、（未ガード区間だった箇所の例外でも）一時ディレクトリは削除される。"""
+        """壊れた batch_attachments.json → 復旧手順つきの運用者向けエラー。
+        書き込み・一時ディレクトリ作成より前に検出する（記録の途中で止まらない）。"""
         _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
         mock_sheets.get_processed_management_numbers.return_value = set()
         self._att_file.write_text("{ this is not valid json !!!")
-        session_dir = self._make_session_dir()
 
-        with patch(
-            "src.batch_main.tempfile.mkdtemp",
-            side_effect=self._selective_mkdtemp(session_dir),
-        ):
-            with self.assertRaises(RuntimeError) as ctx:
+        with patch("src.batch_main.tempfile.mkdtemp") as mock_mkdtemp:
+            with self.assertRaises(batch_main.BatchStateError) as ctx:
                 batch_main.step4_generate_pdfs(
                     _make_profile(),
                     results=_make_batch_results(1),
                     items=_make_batch_items(["001-01-0事例.pdf"]),
                 )
 
+        self.assertIsInstance(ctx.exception, RuntimeError)
         self.assertIn("--step prepare", str(ctx.exception))
-        # 例外経路でも一時ディレクトリが掃除されている（6a）
+        mock_mkdtemp.assert_not_called()
+        mock_sheets.append_output_record.assert_not_called()
+
+    @patch("src.batch_main._create_grouped_drafts_for_batch")
+    @patch("src.batch_main.pdf_merger")
+    @patch("src.batch_main.pdf_creator")
+    @patch("src.batch_main.drive_client")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.ensure_fonts")
+    def test_exception_after_tempdir_creation_still_cleans_tempdir(
+        self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
+        mock_drafts,
+    ):
+        """一時ディレクトリ作成後の例外でも、一時ディレクトリは削除される（6a）。"""
+        _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
+        mock_sheets.get_processed_management_numbers.return_value = set()
+        mock_drafts.side_effect = RuntimeError("unexpected")
+        session_dir = self._make_session_dir()
+
+        with patch(
+            "src.batch_main.tempfile.mkdtemp",
+            side_effect=self._selective_mkdtemp(session_dir),
+        ):
+            with self.assertRaises(RuntimeError):
+                batch_main.step4_generate_pdfs(
+                    _make_profile(),
+                    results=_make_batch_results(1),
+                    items=_make_batch_items(["001-01-0事例.pdf"]),
+                )
+
         self.assertFalse(session_dir.exists())
 
     @patch("src.batch_main.pdf_merger")
@@ -3978,6 +4013,8 @@ class TestStep4SyncFallback(unittest.TestCase):
     _A = "256-16-0【B3】実践事例_医院の取り組み.pdf"
     _B = "256-17-0【B3】実践事例_スキャン提出.pdf"
     _C = "256-18-0【B3】実践事例_朝礼の改善.pdf"
+    # 期限なしで生成し直しを有効にする（run は step=all のときだけ期限を渡す）
+    _NO_LIMIT = float("inf")
 
     def setUp(self):
         patches = [
@@ -4022,7 +4059,9 @@ class TestStep4SyncFallback(unittest.TestCase):
             _meta_for("取り組みA"), _meta_for("スキャン提出"),
         ]
 
-        batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+        batch_main.step4_generate_pdfs(
+            _make_profile(), {}, items=items, fallback_deadline=self._NO_LIMIT,
+        )
 
         calls = self.gen.generate_comment_with_metadata.call_args_list
         self.assertEqual([c.kwargs for c in calls], [
@@ -4043,7 +4082,9 @@ class TestStep4SyncFallback(unittest.TestCase):
             "コメントが空または規定より極端に短い"
         )
         with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
-            batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+            batch_main.step4_generate_pdfs(
+            _make_profile(), {}, items=items, fallback_deadline=self._NO_LIMIT,
+        )
 
         joined = "\n".join(log_ctx.output)
         self.assertIn(f"通常モードでの生成し直しに失敗: {self._A}", joined)
@@ -4061,17 +4102,34 @@ class TestStep4SyncFallback(unittest.TestCase):
 
         with self.assertLogs("jissen_comment", level="ERROR") as log_ctx, \
                 self.assertRaises(PermanentRunFailureError):
-            batch_main.step4_generate_pdfs(_make_profile(), results, items=items)
+            batch_main.step4_generate_pdfs(
+                _make_profile(), results, items=items,
+                fallback_deadline=self._NO_LIMIT,
+            )
 
         # 1 件目で止まり、2 件目は API を呼ばない
         self.assertEqual(self.gen.generate_comment_with_metadata.call_count, 1)
         # Batch で取得済みの 3 件目は PDF 化・記録される
         rows = self.sheets.append_output_record.call_args_list
         self.assertEqual([c.kwargs["management_number"] for c in rows], ["256-18-0"])
-        # 停止の前に完了マーカーが書かれている
-        self.assertEqual(self._marker(), "成功 1件 / エラー 0件 / 未取得 2件")
+        # 停止の前に「中止」マーカーが書かれている（通常モードと同じ表記）
+        self.assertEqual(
+            self._marker(),
+            "中止（残高/認証/権限エラー） 成功 1件 / エラー 0件 / 未取得 2件 / "
+            "未処理あり・再実行が必要",
+        )
         joined = "\n".join(log_ctx.output)
         self.assertIn("1件処理済み", joined)
+
+    def test_no_deadline_means_no_regeneration(self):
+        """期限なし（手動の --step pdfs / 回収）は生成し直さない。未読み込みの
+        別バッチ（Batch 側で課金済み）の item を通常料金で作り直さないため。"""
+        items = self._items([self._A])
+        self.gen.generate_comment_with_metadata.return_value = _meta_for()
+        batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+        self.gen.generate_comment_with_metadata.assert_not_called()
+        self.sheets.append_output_record.assert_not_called()
+        self.assertEqual(self._marker(), "成功 0件 / エラー 0件 / 未取得 1件")
 
     def test_cap_limits_attempts_and_warns_once(self):
         items = self._items([self._A, self._B, self._C, "256-19-0【B3】実践事例_追加.pdf"])
@@ -4079,7 +4137,9 @@ class TestStep4SyncFallback(unittest.TestCase):
 
         with patch.object(batch_main, "_SYNC_FALLBACK_MAX_ITEMS", 2), \
                 self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
-            batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+            batch_main.step4_generate_pdfs(
+            _make_profile(), {}, items=items, fallback_deadline=self._NO_LIMIT,
+        )
 
         self.assertEqual(self.gen.generate_comment_with_metadata.call_count, 2)
         self.assertEqual(self._marker(), "成功 2件 / エラー 0件 / 未取得 2件")
@@ -4102,7 +4162,9 @@ class TestStep4SyncFallback(unittest.TestCase):
     def test_recovery_item_without_text_is_not_attempted(self):
         """Drive 再走査で作った回収用 item（本文なし）は API を呼ばない（P-030）。"""
         items = _make_batch_items([self._A])
-        batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+        batch_main.step4_generate_pdfs(
+            _make_profile(), {}, items=items, fallback_deadline=self._NO_LIMIT,
+        )
         self.gen.generate_comment_with_metadata.assert_not_called()
         self.assertEqual(self._marker(), "成功 0件 / エラー 0件 / 未取得 1件")
 
@@ -4110,7 +4172,9 @@ class TestStep4SyncFallback(unittest.TestCase):
         """CB-3: 出力一覧に記録済みの PDF は再生成しない（二重課金・重複出力防止）。"""
         items = self._items([self._A])
         self.sheets.get_processed_management_numbers.return_value = {"256-16-0"}
-        batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+        batch_main.step4_generate_pdfs(
+            _make_profile(), {}, items=items, fallback_deadline=self._NO_LIMIT,
+        )
         self.gen.generate_comment_with_metadata.assert_not_called()
         self.assertEqual(self._marker(), "成功 0件 / エラー 0件 / 未取得 0件")
 
@@ -4143,14 +4207,312 @@ class TestFallbackDeadlineWiring(unittest.TestCase):
     @patch("src.batch_main.step4_generate_pdfs")
     @patch("src.batch_main.step3_wait_and_get_results")
     @patch("src.batch_main.sheets_client")
-    def test_resume_passes_its_deadline_to_step4(
+    def test_resume_does_not_regenerate_in_sync_mode(
         self, mock_sheets, mock_step3, mock_step4, mock_mark,
     ):
+        """回収では生成し直さない（結果の無い item は続く step1 が Batch で投入）。"""
         mock_sheets.get_open_batch_ids.return_value = ["msgbatch_a"]
         mock_step3.return_value = {"file-1": _meta_for()}
-        with patch("src.batch_main.time.monotonic", return_value=500.0):
-            batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
-        self.assertEqual(mock_step4.call_args.kwargs["fallback_deadline"], 1100.0)
+        batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
+        self.assertIsNone(mock_step4.call_args.kwargs.get("fallback_deadline"))
+
+    @patch("src.batch_main._mark_batches_done")
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main._load_results_from_disk")
+    @patch("src.batch_main.discover.resolve_run_config")
+    def test_step_pdfs_does_not_regenerate_in_sync_mode(
+        self, mock_resolve, mock_load, mock_step4, mock_mark,
+    ):
+        """手動の --step pdfs は disk の結果が全バッチ分とは限らないため生成し直さない。"""
+        mock_resolve.return_value = _make_profile()
+        mock_load.return_value = {"file-1": _meta_for()}
+        batch_main.run(batch_mode=True, step="pdfs")
+        self.assertIsNone(mock_step4.call_args.kwargs["fallback_deadline"])
+
+
+
+class _FakeOutputSheet:
+    """出力一覧タブの代役（A/B/C/D/G 列）。記録が後続の読み取りに反映される。"""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, str]] = []
+
+    def append_output_record(self, *, management_number, clinic_name, person_name,
+                             sample_name, drive_url, sheet_name,
+                             source_file_name="", member_rows=None):
+        for m in member_rows or []:
+            self.rows.append({"A": management_number, "B": m["clinic_name"],
+                              "C": m["person_name"], "D": m["sample_name"],
+                              "G": source_file_name})
+        self.rows.append({"A": management_number, "B": clinic_name,
+                          "C": person_name, "D": sample_name, "G": source_file_name})
+
+    def install(self, mock_sheets) -> None:
+        mock_sheets.append_output_record.side_effect = self.append_output_record
+        mock_sheets.get_processed_management_numbers.side_effect = (
+            lambda sheet_name=None, **_: {r["A"] for r in self.rows}
+        )
+        mock_sheets.get_recorded_attachment_names.side_effect = (
+            lambda sheet_name=None, **_: {r["D"] for r in self.rows}
+        )
+
+        def _recorded_mains(sheet_name=None, **_):
+            exact = {
+                r["A"]: (r["B"], r["C"]) for r in self.rows
+                if not r["D"].startswith(("【添付資料】", "【チーム配布】"))
+            }
+            return RecordedMains(exact=exact, legacy={})
+
+        mock_sheets.get_recorded_main_destinations.side_effect = _recorded_mains
+
+
+class TestStep4ReviewFixes(unittest.TestCase):
+    """独立レビュー（Phase 29）の指摘: 再回収での二重記録・Google 認証切れ・
+    読み取りの順序。"""
+
+    _MAIN_A = "256-16-0【B3】実践事例_医院の取り組み.pdf"
+    _MAIN_B = "256-17-0【B3】実践事例_朝礼の改善.pdf"
+    _ATT_A = "256-16-1【添付資料】補足データ.pdf"
+
+    def setUp(self):
+        patches = [
+            patch("src.batch_main.ensure_fonts"),
+            patch("src.batch_main.sheets_client"),
+            patch("src.batch_main.drive_client"),
+            patch("src.batch_main.pdf_creator"),
+            patch("src.batch_main.pdf_merger"),
+            patch("src.batch_main.comment_generator"),
+            patch("src.batch_main.gmail_client"),
+        ]
+        mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        (_f, self.sheets, self.drive, _c, self.merger, self.gen, _g) = mocks
+        _install_step4_mocks(self.drive, self.merger, self.sheets)
+        self.sheet = _FakeOutputSheet()
+        self.sheet.install(self.sheets)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        logs_patch = patch.object(batch_main, "LOGS_DIR", Path(tmp.name))
+        logs_patch.start()
+        self.addCleanup(logs_patch.stop)
+
+    def _queue_attachment(self) -> None:
+        (batch_main.LOGS_DIR / "batch_attachments.json").write_text(json.dumps([
+            {"file_id": "aA", "file_name": self._ATT_A,
+             "management_number": "256-16-1", "pre_fix_row_trust": "trusted"},
+        ], ensure_ascii=False))
+
+    def _items_and_results(self):
+        items = [{"custom_id": "item_0001", "pdf_data_id": "mA",
+                  "pdf_file_name": self._MAIN_A}]
+        results = {"item_0001": {"clinic_name": "A歯科", "person_name": "甲 太郎",
+                                 "sample_title": "取り組み", "comment": "あ" * 150}}
+        return items, results
+
+    def test_rerun_does_not_record_attachments_twice(self):
+        """--step pdfs の再実行・回収（Drive 再走査）で、記録済みの添付資料を
+        二重に記録しない（P-020 / P-031）。"""
+        items, results = self._items_and_results()
+        self._queue_attachment()
+        batch_main.step4_generate_pdfs(_make_profile(), results, items=items)
+        rows_after_first = list(self.sheet.rows)
+        self.assertIn(f"【添付資料】{self._ATT_A}", [r["D"] for r in rows_after_first])
+
+        batch_main.step4_generate_pdfs(_make_profile(), results, items=items)
+        self.assertEqual(self.sheet.rows, rows_after_first)
+
+    def test_attachment_snapshots_are_read_before_the_first_write(self):
+        """添付資料の出力先・重複判定のスナップショットは、記録を始める前に読む
+        （読み取りの失敗で記録の途中に止まらない）。"""
+        items, results = self._items_and_results()
+        self._queue_attachment()
+        batch_main.step4_generate_pdfs(_make_profile(), results, items=items)
+        names = [c[0] for c in self.sheets.mock_calls]
+        first_append = names.index("append_output_record")
+        self.assertLess(names.index("get_recorded_main_destinations"), first_append)
+        self.assertLess(names.index("get_recorded_attachment_names"), first_append)
+
+    def test_google_auth_failure_stops_step4_with_halt_marker(self):
+        """Drive の OAuth トークン失効は 1 件ずつのエラーにせず止める。緑で
+        終わってバッチを回収完了にすると、次回に全件を再投入（二重課金）する。"""
+        from google.auth.exceptions import RefreshError as _RefreshError
+
+        items = [
+            {"custom_id": f"item_{i}", "pdf_data_id": f"id_{i}",
+             "pdf_file_name": f"256-{16 + i}-0【B3】実践事例_{i}.pdf"}
+            for i in range(3)
+        ]
+        results = {it["custom_id"]: {"clinic_name": "A歯科", "person_name": "甲 太郎",
+                                     "sample_title": "t", "comment": "あ" * 150}
+                   for it in items}
+        self._queue_attachment()
+        self.drive.download_pdf.side_effect = _RefreshError("invalid_grant")
+
+        with self.assertRaises(PermanentRunFailureError) as ctx:
+            batch_main.step4_generate_pdfs(_make_profile(), results, items=items)
+
+        self.assertIsInstance(ctx.exception.__cause__, _RefreshError)
+        # 1 件目で止まり、残りの PDF・添付資料には進まない
+        self.assertEqual(self.drive.download_pdf.call_count, 1)
+        self.assertEqual(self.sheet.rows, [])
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(
+            marker,
+            "中止（残高/認証/権限エラー） 成功 0件 / エラー 0件 / 未取得 0件 / "
+            "未処理あり・再実行が必要",
+        )
+
+    def test_run_all_keeps_batch_open_when_google_auth_fails_in_step4(self):
+        """step=all: step4 が Google 認証切れで止まったら、バッチを回収完了に
+        しない（次回の step=all が再投入せずに回収し直す）。"""
+        from google.auth.exceptions import RefreshError as _RefreshError
+
+        items = [{"custom_id": "item_0", "pdf_data_id": "id_0",
+                  "pdf_file_name": self._MAIN_A, "pdf_text": _PDF_TEXT}]
+        results = {"item_0": {"clinic_name": "A歯科", "person_name": "甲 太郎",
+                              "sample_title": "t", "comment": "あ" * 150}}
+        self.drive.download_pdf.side_effect = _RefreshError("invalid_grant")
+        self.sheets.get_open_batch_ids.return_value = []
+        with patch.object(batch_main.discover, "resolve_run_config",
+                          return_value=_make_profile()), \
+                patch.object(batch_main.run_common, "require_anthropic_api_key"), \
+                patch.object(batch_main, "step1_prepare", return_value=items), \
+                patch.object(batch_main, "step2_submit_batch",
+                             return_value=["msgbatch_1"]), \
+                patch.object(batch_main, "_collect_results_for_batches",
+                             return_value=results), \
+                patch.object(batch_main, "_mark_batches_done") as mock_mark:
+            with self.assertRaises(PermanentRunFailureError):
+                batch_main.run(batch_mode=True, step="all")
+        mock_mark.assert_not_called()
+
+
+class TestBatchOperatorErrors(unittest.TestCase):
+    """運用者が対処できる停止は「想定外のエラー」ではなく理由と対処を示す。"""
+
+    def test_disk_loaders_raise_operator_errors(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)):
+            for loader in (
+                batch_main._load_items_from_disk,
+                batch_main._load_results_from_disk,
+                batch_main._load_batch_ids_from_disk,
+            ):
+                with self.subTest(loader=loader.__name__), \
+                        self.assertRaises(batch_main.StepInputMissingError) as ctx:
+                    loader()
+                self.assertIsInstance(ctx.exception, FileNotFoundError)
+                self.assertIsInstance(ctx.exception, batch_main.OperatorError)
+
+    def test_still_processing_error_has_its_own_title(self):
+        self.assertNotEqual(
+            batch_main.BatchStillProcessingError.title,
+            batch_main.OperatorError.title,
+        )
+        self.assertTrue(issubclass(batch_main.BatchStillProcessingError, TimeoutError))
+
+    def test_old_results_file_drops_unusable_short_comments(self):
+        """出力ゲート導入前のバージョンが保存した結果の短いコメントは出荷しない。"""
+        good = {"clinic_name": "A", "person_name": "甲", "sample_title": "t",
+                "comment": "あ" * 150}
+        short = dict(good, comment="あ" * 40)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)):
+            (Path(tmp) / "batch_results.json").write_text(
+                json.dumps({"c_good": good, "c_short": short}, ensure_ascii=False)
+            )
+            with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+                loaded = batch_main._load_results_from_disk()
+        self.assertEqual(set(loaded), {"c_good"})
+        self.assertIn("c_short", "\n".join(log_ctx.output))
+
+
+class TestStep1PreparationFailures(unittest.TestCase):
+    """step1: 系統的な失敗だけを止める。PDF 固有の恒久的な状態は警告して続ける。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = patch.object(batch_main, "LOGS_DIR", Path(tmp.name))
+        p.start()
+        self.addCleanup(p.stop)
+
+    @patch("src.batch_main.comment_generator")
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.drive_client")
+    def test_only_unreadable_oversized_pdfs_do_not_stop_the_run(
+        self, mock_drive, mock_sheets, mock_reader, mock_gen,
+    ):
+        """文字を読み取れず PDF ごと渡すにも大きすぎる PDF しかないときは、止めずに
+        空の準備結果を返す（止めると添付資料のコピーも含め毎回止まり続ける）。"""
+        from src.comment_generator import UnreadablePdfError
+
+        mock_drive.list_pdfs.return_value = [
+            {"id": "id_1", "name": "001-01-0【B3】実践事例_スキャン.pdf"},
+        ]
+        mock_sheets.get_processed_management_numbers.return_value = set()
+        mock_sheets.get_legacy_management_numbers.return_value = set()
+        mock_sheets.get_recorded_attachment_names.return_value = set()
+        mock_drive.download_pdf.return_value = b"%PDF-1.4 big scan"
+        mock_reader.extract_text.return_value = ""
+        mock_gen.document_base64_for.side_effect = UnreadablePdfError("20MB 超")
+
+        items = batch_main.step1_prepare(_make_profile(), test_count=0)
+
+        self.assertEqual(items, [])
+        skips = json.loads((batch_main.LOGS_DIR / "batch_step1_skips.json").read_text())
+        self.assertEqual([s["reason"] for s in skips], ["empty_text_extraction"])
+
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.drive_client")
+    def test_download_failures_stop_and_point_to_an_existing_skips_file(
+        self, mock_drive, mock_sheets, mock_reader,
+    ):
+        mock_drive.list_pdfs.return_value = [
+            {"id": "id_1", "name": "001-01-0【B3】実践事例.pdf"},
+        ]
+        mock_sheets.get_processed_management_numbers.return_value = set()
+        mock_sheets.get_legacy_management_numbers.return_value = set()
+        mock_sheets.get_recorded_attachment_names.return_value = set()
+        mock_drive.download_pdf.side_effect = OSError("network unreachable")
+
+        with self.assertRaises(batch_main.BatchStateError) as ctx:
+            batch_main.step1_prepare(_make_profile(), test_count=0)
+
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertIn("network unreachable", str(ctx.exception))
+        self.assertTrue((batch_main.LOGS_DIR / "batch_step1_skips.json").exists())
+
+
+class TestResumeNotFoundAndListMode(unittest.TestCase):
+
+    @patch("src.batch_main.report_warning")
+    @patch("src.batch_main._mark_batches_done")
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main.step3_wait_and_get_results")
+    @patch("src.batch_main.sheets_client")
+    def test_missing_batch_is_shown_in_the_run_summary(
+        self, mock_sheets, mock_step3, mock_step4, mock_mark, mock_warn,
+    ):
+        """回収できないバッチ（404）は実行画面にも警告を出す（API キーを別の
+        ワークスペースのものに変えた場合などに気づけるように）。"""
+        mock_sheets.get_open_batch_ids.return_value = ["msgbatch_gone"]
+        request = httpx.Request("GET", "https://api.anthropic.com")
+        mock_step3.side_effect = anthropic.NotFoundError(
+            "not found", response=httpx.Response(404, request=request), body=None,
+        )
+        batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
+        mock_warn.assert_called_once()
+        self.assertIn("msgbatch_gone", mock_warn.call_args.args[1])
+        self.assertIn("ANTHROPIC_API_KEY", mock_warn.call_args.args[1])
+
+    @patch("src.batch_main.discover.handle_list_mode")
+    def test_quoted_list_keyword_runs_list_mode(self, mock_list):
+        batch_main.run(batch_mode=True, target_folder=' "__list__" ')
+        mock_list.assert_called_once()
 
 
 if __name__ == "__main__":

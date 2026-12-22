@@ -30,6 +30,7 @@ from src import config
 from src.comment_generator import PermanentRunFailureError
 from src.errors import OperatorError, OperatorInputError, missing_secret_message
 from src.errors import report_fatal_error, report_warning
+from src.sheets_client import is_transient_google_error
 from src.utils import extract_management_number, is_attachment_filename, setup_logging
 from src.utils import extract_clinic_number, extract_legacy_management_number
 from src.utils import is_team_filename
@@ -128,10 +129,7 @@ def fatal_errors_reported() -> Iterator[None]:
     try:
         yield
     except OperatorError as e:
-        report_fatal_error(
-            "実行を中止しました（入力・設定の確認が必要です）",
-            str(e), setup_logging(),
-        )
+        report_fatal_error(e.title, str(e), setup_logging())
         raise SystemExit(1) from None
     except PermanentRunFailureError as e:
         # main.run は Google トークン失効も PermanentRunFailureError に包んで
@@ -156,12 +154,44 @@ def fatal_errors_reported() -> Iterator[None]:
         raise SystemExit(1) from None
     except Exception as e:
         name = type(e).__name__
+        if is_transient_google_error(e):
+            # 再試行の時間内に回復しなかった Google 側の一時障害（5xx・回数制限・
+            # タイムアウト等）。コードの不具合ではないため「開発担当に連絡」とは
+            # 案内しない（Traceback はジョブログに残す）。
+            guide = (
+                "Google（スプレッドシート / Drive）に一時的に接続できませんでした"
+                "（Google 側の一時的な障害の可能性）。少し時間をおいて、同じ設定で"
+                "再実行してください。出力一覧シートに記録済みの分は処理済みのまま"
+                "残るため、続きから処理されます。"
+            )
+            report_fatal_error(
+                "Google に接続できず停止しました（一時的な障害）",
+                f"{guide}\n詳細: {name}: {_first_line(e)}", setup_logging(),
+                summary=guide,
+            )
+            raise
         report_fatal_error(
             "想定外のエラーで停止しました（開発担当に連絡してください）",
             f"{name}: {_first_line(e)}", setup_logging(),
             summary=f"{name}（詳細はジョブログの Traceback を開発担当に共有してください）",
         )
         raise
+
+
+def google_auth_halt(e: RefreshError) -> PermanentRunFailureError:
+    """Google 認証の恒久失敗（OAuth トークン失効）をラン停止用の例外に包む。
+
+    以降の Drive 操作もすべて失敗するため、呼び出し側は 1 件ずつのエラーに
+    せずループを止め、マーカーを書いてからこれを送出する。``__cause__`` に元の
+    ``RefreshError`` を残す（``fatal_errors_reported`` が Anthropic ではなく
+    Google トークンの案内を出せるように）。
+    """
+    halt = PermanentRunFailureError(
+        f"Google 認証エラー（OAuth トークン失効の可能性）: {e}。"
+        f"GOOGLE_OAUTH_TOKEN_JSON を再発行して再実行してください。"
+    )
+    halt.__cause__ = e
+    return halt
 
 
 def _report_google_auth_failure(e: BaseException) -> None:

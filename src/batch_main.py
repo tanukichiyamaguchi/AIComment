@@ -50,12 +50,13 @@ from src import pdf_reader, comment_generator, pdf_creator, pdf_merger
 from src.comment_generator import (
     PermanentRunFailureError,
     UnreadablePdfError,
+    is_usable_comment,
     permanent_failure_message,
 )
 from src.discover import RunConfig
-from src.errors import OperatorInputError
+from src.errors import OperatorError, OperatorInputError, report_warning
 from src.profile import ProfileConfig
-from src.sheets_client import MasterRecord
+from src.sheets_client import MasterRecord, RecordedMains
 
 
 # 添付資料 PDF の情報（file id / file name / 管理番号）を Step1→Step4 で
@@ -63,6 +64,20 @@ from src.sheets_client import MasterRecord
 # とは別ファイルにして、既存の prep 形式を壊さずに passthrough 情報を運ぶ。
 _BATCH_ATTACHMENTS_FILE = "batch_attachments.json"
 _BATCH_RESULTS_FILE = "batch_results.json"
+
+
+class BatchStateError(OperatorError, RuntimeError):
+    """Batch の途中状態（logs/ のファイル・準備結果）が原因の停止。運用者が対処できる。"""
+
+
+class StepInputMissingError(OperatorError, FileNotFoundError):
+    """手動のステップ実行に必要な logs/ のファイルが無い（前のステップが先に必要）。"""
+
+
+class BatchStillProcessingError(OperatorError, TimeoutError):
+    """待機時間内にバッチが終わらなかった（Anthropic 側で処理は続いている）。"""
+
+    title = "Batch の処理が終わらないため中断しました（再実行で続きから回収します）"
 
 
 def _atomic_write_json(target: Path, payload: Any) -> None:
@@ -87,7 +102,7 @@ def _load_items_from_disk() -> list[dict]:
     """
     prep_file = LOGS_DIR / "batch_prep.json"
     if not prep_file.exists():
-        raise FileNotFoundError(
+        raise StepInputMissingError(
             f"{prep_file} がありません。--step prepare を先に実行してください"
         )
     return json.loads(prep_file.read_text())
@@ -102,10 +117,23 @@ def _load_results_from_disk() -> dict[str, dict[str, str]]:
     """``batch_results.json`` から step3 の結果をロードする（CB-2）。"""
     results_file = LOGS_DIR / _BATCH_RESULTS_FILE
     if not results_file.exists():
-        raise FileNotFoundError(
+        raise StepInputMissingError(
             f"{results_file} がありません。--step results を先に実行してください"
         )
-    return json.loads(results_file.read_text())
+    results: dict[str, dict[str, str]] = json.loads(results_file.read_text())
+    # 出力ゲート導入前のバージョンが保存したファイルには、極端に短いコメントが
+    # 残り得る。出荷せず「結果なし」として扱う（出力一覧に記録しないので、
+    # 次回の step=all で処理し直される）。空のコメントは step4 がエラーにする。
+    unusable = [
+        cid for cid, meta in results.items()
+        if meta.get("comment") and not is_usable_comment(meta["comment"])
+    ]
+    if unusable:
+        setup_logging().warning(
+            f"{results_file} の {len(unusable)}件はコメントが短すぎて使えないため"
+            f"出力しません: {', '.join(unusable)}"
+        )
+    return {cid: m for cid, m in results.items() if cid not in unusable}
 
 
 # Anthropic Batch の custom_id 制約（英数・``_``・``-`` のみ / 最大 64 文字）。
@@ -508,15 +536,30 @@ def step1_prepare(
             elif outcome["status"] == "error":
                 skip_download_error += 1
 
-    # 新規対象があるのに 1 件も準備できなかった場合は異常（ネットワーク断・
-    # 権限剥奪・全 PDF 破損など系統的な障害の兆候）。「0 件投入 → 成功 0 件で
-    # 緑終了」という無言の空振りを防ぎ、loud に停止する（P-001）。
-    if targets and not items:
-        raise RuntimeError(
+    skips_file = LOGS_DIR / "batch_step1_skips.json"
+    # 新規対象があるのに 1 件も準備できず、取得・読み込みのエラーを含む場合は
+    # 異常（ネットワーク断・権限剥奪・全 PDF 破損など系統的な障害の兆候）。
+    # 「0 件投入 → 成功 0 件で緑終了」という無言の空振りを防ぎ、loud に停止
+    # する（P-001）。文字を読み取れず PDF ごと渡すにも大きすぎるだけの PDF
+    # （抽出失敗）は、その PDF 固有の恒久的な状態なので止めない（通常モードと
+    # 同じく警告してスキップ。止めると、その 1 件のせいで添付資料のコピーも
+    # 含めて毎回の実行が止まり続ける）。
+    if targets and not items and skip_download_error:
+        _atomic_write_json(skips_file, skipped_records)
+        example = next(
+            (r for r in skipped_records
+             if r.get("reason") == "download_or_parse_error"),
+            None,
+        )
+        raise BatchStateError(
             f"Step 1: 新規対象 {len(targets)} 件すべての準備に失敗しました"
             f"（取得エラー {skip_download_error} / 抽出失敗 {skip_extract_fail}）。"
-            f"ネットワーク・権限・PDF の破損を確認してください"
-            f"（詳細: logs/batch_step1_skips.json）。"
+            f"Drive の共有設定・ネットワーク・PDF の破損を確認してください"
+            + (
+                f"（例: {example['file_name']}: {example['error']}）"
+                if example else ""
+            )
+            + "。"
         )
 
     logger.info(
@@ -543,7 +586,6 @@ def step1_prepare(
 
     # M-2: スキップされた PDF の manifest を別ファイルに出力。1000 PDF 規模で
     # 何件がどの理由で消えたかを後追いできるようにする。
-    skips_file = LOGS_DIR / "batch_step1_skips.json"
     _atomic_write_json(skips_file, skipped_records)
     logger.info(f"スキップ記録: {skips_file} ({len(skipped_records)} 件)")
 
@@ -567,7 +609,7 @@ def _load_batch_ids_from_disk() -> list[str]:
     """``logs/batch_id.txt`` からバッチ ID リストを読む（1 行 1 ID）。"""
     batch_id_file = LOGS_DIR / "batch_id.txt"
     if not batch_id_file.exists():
-        raise FileNotFoundError(
+        raise StepInputMissingError(
             f"{batch_id_file} がありません。--batch-id で回収対象のバッチ ID を"
             f"明示指定するか、--step all で最初から実行してください"
             f"（未回収バッチはスプレッドシートの "
@@ -597,7 +639,7 @@ def step2_submit_batch(
         ``logs/batch_id.txt``（1 行 1 ID）を読み戻して
         ``python -m src.batch_main --step results --batch-id <id[,id2...]>`` で
         結果取得フェーズから再開できる（既にバッチは Anthropic 側で課金確定済み）。
-        GHA は ``logs/`` を ``actions/upload-artifact@v4`` で 30 日保管するため、
+        GHA は ``logs/`` を ``actions/upload-artifact`` で 30 日保管するため、
         Job が失敗してもアーティファクトから batch_id を取り出せる。
 
     バッチ状態のスプレッドシート記録（二重課金防止）:
@@ -745,7 +787,12 @@ def step3_wait_and_get_results(
             f"未回収バッチ ({batch_id}) を自動検知して回収から再開します"
             f"（または --step results --batch-id {batch_id} で手動回収）。"
         )
-        raise TimeoutError("Batch API結果の取得がタイムアウトしました")
+        raise BatchStillProcessingError(
+            f"Batch（{batch_id}）が {max_wait // 60} 分待っても終わりませんでした。"
+            f"Anthropic 側で処理は続いており、追加の料金はかかりません。しばらく"
+            f"（目安 1〜数時間）おいてから同じ設定で再実行すると、再投入せずに"
+            f"このバッチの結果を回収して続きから処理します。"
+        )
 
     results, failed_ids = comment_generator.get_batch_results(batch_id)
     logger.info(
@@ -815,6 +862,10 @@ class _SyncFallback:
     """
 
     def __init__(self, deadline: float | None) -> None:
+        # deadline が None なら生成し直しをしない。手動の --step pdfs / 回収・
+        # レジュームでは、まだ読み込んでいない別バッチの item（Batch 側で課金
+        # 済み）まで通常料金で作り直してしまい得るため、step=all でこの実行が
+        # 投入した分の結果を全部読み込んだときだけ使う。
         self.deadline = deadline
         self.attempted = 0
         self.halted: PermanentRunFailureError | None = None
@@ -822,14 +873,15 @@ class _SyncFallback:
 
     def generate(self, item: dict, logger: Any) -> dict[str, str] | None:
         """item のコメントを生成して返す。生成しない / できないときは None。"""
+        if self.deadline is None or self.halted is not None:
+            return None
         if not (item.get("pdf_text") or item.get("pdf_base64")):
             # Drive 再走査で作った回収用 item（本文なし）。未記録のまま残せば
             # 同じ step=all ランの step1 が再投入する（P-030）。
             return None
-        if self.halted is not None:
-            return None
-        if self.attempted >= _SYNC_FALLBACK_MAX_ITEMS or (
-            self.deadline is not None and time.monotonic() > self.deadline
+        if (
+            self.attempted >= _SYNC_FALLBACK_MAX_ITEMS
+            or time.monotonic() > self.deadline
         ):
             if not self._limit_warned:
                 self._limit_warned = True
@@ -894,7 +946,8 @@ def step4_generate_pdfs(
         profile: 実行時設定（``ProfileConfig`` または ``RunConfig``）
         results: ``{custom_id: {clinic_name, person_name, sample_title, comment}}``
         items: 準備データ（Noneの場合はファイルから読み込み）
-        fallback_deadline: 通常モード再生成の期限（None なら件数上限のみ）
+        fallback_deadline: 通常モード再生成の期限。None なら生成し直しをしない
+            （step=all の新規投入分以外。``_SyncFallback`` 参照）
     """
     logger = setup_logging()
     logger.info("=== Step 4: PDF生成 & Drive保存 ===")
@@ -909,7 +962,7 @@ def step4_generate_pdfs(
     # プロファイル / 対象フォルダの取り違え等）。黙って「成功 0 件」を書くと回収
     # 失敗が隠れてしまうため、ここで loud に停止する（無言の no-op を撲滅）。
     if results and not items:
-        raise RuntimeError(
+        raise BatchStateError(
             "step4: バッチ結果は存在しますが処理対象 items を 1 件も解決できません"
             "（batch_prep.json も Drive 再走査も 0 件）。プロファイル / 対象フォルダが"
             "バッチ投入時と一致しているか確認してください（無言の成功 0 件を防止）。"
@@ -976,6 +1029,19 @@ def step4_generate_pdfs(
     run_common.require_non_empty_master(
         master_records, profile.master_sheet_name, master_strict, logger,
     )
+    # 添付資料の予約と、その出力先・重複判定に使う出力一覧のスナップショットは
+    # 書き込みを始める前に読む（通常モードと同じ順序。読み取りに失敗しても
+    # 記録の途中では止まらず、何も書かずに止まる）。
+    attachment_records = _load_attachment_records()
+    recorded_mains = RecordedMains(exact={}, legacy={})
+    recorded_attachments: set[str] = set()
+    if attachment_records:
+        recorded_mains = sheets_client.get_recorded_main_destinations(
+            sheet_name=profile.output_sheet_name,
+        )
+        recorded_attachments = sheets_client.get_recorded_attachment_names(
+            sheet_name=profile.output_sheet_name,
+        )
 
     # Gmail 下書きは Step4 末尾でまとめて作成する（同じメールアドレスを持つ
     # 複数 PDF を 1 通に集約するため）。ループ中は draft_items に蓄積するだけ。
@@ -991,6 +1057,8 @@ def step4_generate_pdfs(
 
     # Batch 結果の無い item を通常モードで生成し直す（件数・期限つき）。
     fallback = _SyncFallback(fallback_deadline)
+    # Google 認証の恒久失敗（OAuth トークン失効）で止めたときの停止理由。
+    google_halt: PermanentRunFailureError | None = None
 
     # 一時ディレクトリの掃除は mkdtemp 直後からの try/finally で保証する。
     # 以前は末尾のドラフト作成呼び出しだけを finally が包んでおり、メイン
@@ -1254,6 +1322,15 @@ def step4_generate_pdfs(
                 if not keep_outputs:
                     shutil.rmtree(pdf_subdir, ignore_errors=True)
 
+            except RefreshError as e:
+                # Google 認証の恒久失敗。以降の Drive 操作もすべて失敗するため、
+                # 1 件ずつのエラーにせず止める（通常モードと同じ）。中止マーカーを
+                # 書いてから送出するので _mark_batches_done に進まず、次回の
+                # step=all がこのバッチを再回収する（再投入・二重課金はしない）。
+                google_halt = run_common.google_auth_halt(e)
+                logger.error(str(google_halt))
+                break
+
             except Exception as e:
                 logger.error(
                     f"処理エラー: {custom_id} ({pdf_file_name}) - {e}",
@@ -1267,17 +1344,30 @@ def step4_generate_pdfs(
         # （Claude API / コメントページ生成 / 結合）は一切しない。ファイルが
         # 存在しない（添付資料ゼロ）場合は何もしない。添付資料 PDF も同じ
         # session_outputs_dir / draft_items に蓄積される（同じ個人宛グループに合流）。
-        _process_attachments(
-            profile, case_map, stats, master_records,
-            session_outputs_dir, draft_items,
-            keep_outputs=keep_outputs,
-        )
+        if google_halt is None:
+            try:
+                _process_attachments(
+                    profile, attachment_records, recorded_mains,
+                    recorded_attachments, case_map, stats, master_records,
+                    session_outputs_dir, draft_items,
+                    keep_outputs=keep_outputs,
+                )
+            except RefreshError as e:
+                google_halt = run_common.google_auth_halt(e)
+                logger.error(str(google_halt))
 
         # ── 集約下書き作成 ──
         # メイン + 添付資料経路で蓄積した draft_items をメールアドレスでグルーピング
         # し、グループごとに 1 通の Gmail 下書きを作成する。Gmail 下書きの ON/OFF
         # 判定は ``_create_grouped_drafts_for_batch`` 内で行う。一時ファイル削除は必ず行う。
-        _create_grouped_drafts_for_batch(draft_items)
+        # Google 認証が切れていれば添付資料・下書きも必ず失敗するため行わない。
+        if google_halt is None:
+            _create_grouped_drafts_for_batch(draft_items)
+        else:
+            logger.warning(
+                "Google 認証エラーのため、残りの添付資料のコピーと下書き作成を"
+                "行わずに停止します"
+            )
     finally:
         shutil.rmtree(session_outputs_dir, ignore_errors=True)
 
@@ -1302,28 +1392,35 @@ def step4_generate_pdfs(
     )
 
     # 出力一覧シートの最終行に「完了」マーカーを 1 行追加（fail-soft）。
+    # ラン停止時は通常モードと同じく「中止」マーカーにする。
+    halted = google_halt or fallback.halted
+    counts = (
+        f"成功 {stats['success']}件 / "
+        f"エラー {stats['error']}件 / "
+        f"未取得 {stats['missing']}件"
+        f"{pending_note}"
+    )
     run_common.append_completion_marker_safe(
         sheets_client,
         profile.output_sheet_name,
         (
-            f"成功 {stats['success']}件 / "
-            f"エラー {stats['error']}件 / "
-            f"未取得 {stats['missing']}件"
-            f"{pending_note}"
+            f"中止（残高/認証/権限エラー） {counts} / 未処理あり・再実行が必要"
+            if halted is not None else counts
         ),
         logger,
     )
 
-    # 生成し直しが残高不足・認証エラーで止まっていたら、取得済み分の PDF 化と
-    # マーカーを済ませた今、ランを失敗として止める（_mark_batches_done に
-    # 進まないため、次回の step=all が同じバッチを安全に再回収する）。
-    if fallback.halted is not None:
-        logger.error(
-            permanent_failure_message(
-                processed=stats["success"], detail=str(fallback.halted),
+    # 残高不足・認証エラー（Anthropic / Google）で止まっていたら、取得済み分の
+    # PDF 化とマーカーを済ませた今、ランを失敗として止める（_mark_batches_done
+    # に進まないため、次回の step=all が同じバッチを安全に再回収する）。
+    if halted is not None:
+        if google_halt is None:
+            logger.error(
+                permanent_failure_message(
+                    processed=stats["success"], detail=str(halted),
+                )
             )
-        )
-        raise fallback.halted
+        raise halted
 
 
 def _collect_draft_item_batch(
@@ -1358,8 +1455,33 @@ def _create_grouped_drafts_for_batch(
     run_common.create_grouped_drafts(draft_items, gmail_client)
 
 
+def _load_attachment_records() -> list[dict]:
+    """``batch_attachments.json``（step1 / Drive 再走査が予約した添付資料）を読む。
+
+    ファイルが無ければ空リスト。壊れていれば復旧手順つきの ``BatchStateError``。
+    """
+    attachments_file = LOGS_DIR / _BATCH_ATTACHMENTS_FILE
+    if not attachments_file.exists():
+        return []
+    try:
+        records: list[dict] = json.loads(attachments_file.read_text())
+    except json.JSONDecodeError as e:
+        # atomic write（P-023）により通常は起きないが、手編集・部分コピー等で
+        # 壊れた場合に生の Traceback で終わらせず、復旧手順つきで loud に停止
+        # する（P-001）。
+        raise BatchStateError(
+            f"添付資料データが壊れています: {attachments_file}。"
+            f"このファイルを削除するか、--step prepare を再実行して"
+            f"作り直してください（元エラー: {e}）"
+        ) from e
+    return records
+
+
 def _process_attachments(
     profile: ProfileConfig | RunConfig,
+    attachment_records: list[dict],
+    recorded_mains: RecordedMains,
+    recorded_attachments: set[str],
     case_map: dict[str, tuple[str, str, str]],
     stats: dict[str, int],
     master_records: list[MasterRecord],
@@ -1367,7 +1489,7 @@ def _process_attachments(
     draft_items: list[dict[str, Any]],
     keep_outputs: bool = True,
 ) -> None:
-    """``batch_attachments.json`` を読み、添付資料をメインと同じ出力先へコピーする。
+    """予約済みの添付資料を、メインと同じ出力先へコピーする。
 
     AI 処理（Claude API / コメントページ生成 / 結合）は一切しない。元 PDF の
     バイト列をそのまま再アップロードし、出力一覧シートに「【添付資料】<元名>」
@@ -1377,8 +1499,16 @@ def _process_attachments(
     ``pre_fix_row_trust`` が ``trusted`` のときだけ）。見つからない添付資料は「添付保留」
     （``stats['skip_attachment_pending']``、エラーではない）。
 
+    出力一覧に記録済みの添付資料（``【添付資料】<元名>``）はコピーしない。
+    回収（Drive 再走査）・``--step pdfs`` の再実行・旧バージョンの予約ファイル
+    のどれで予約されていても、同じ添付資料を二重に記録しない（P-020 / P-031）。
+
     Args:
         profile: 実行時設定（出力フォルダ ID / シート名を参照）
+        attachment_records: ``_load_attachment_records`` の結果
+        recorded_mains: 出力一覧の記録済みメイン（Step4 開始時に読んだもの）
+        recorded_attachments: 出力一覧の記録済み添付資料の実践事例名
+            （``【添付資料】<元名>``。Step4 開始時に読んだもの）
         case_map: メイン処理で構築した管理番号 →
             ``(医院番号, 医院名, 個人名)`` の対応表
         stats: Step4 の統計 dict（``success`` / ``error`` /
@@ -1387,22 +1517,6 @@ def _process_attachments(
             メイン経路と共有する（毎回読まない）。
     """
     logger = setup_logging()
-    attachments_file = LOGS_DIR / _BATCH_ATTACHMENTS_FILE
-    if not attachments_file.exists():
-        logger.info("添付資料データなし（batch_attachments.json 不在）")
-        return
-
-    try:
-        attachment_records: list[dict] = json.loads(attachments_file.read_text())
-    except json.JSONDecodeError as e:
-        # atomic write（P-023）により通常は起きないが、手編集・部分コピー等で
-        # 壊れた場合に生の Traceback で終わらせず、復旧手順つきで loud に停止
-        # する（P-001）。
-        raise RuntimeError(
-            f"添付資料データが壊れています: {attachments_file}。"
-            f"このファイルを削除するか、--step prepare を再実行して"
-            f"作り直してください（元エラー: {e}）"
-        ) from e
     if not attachment_records:
         logger.info("添付資料 0 件")
         return
@@ -1417,14 +1531,16 @@ def _process_attachments(
             pdf_path=pdf_path,
         )
 
-    # 過去の実行で記録済みのメイン（添付資料だけが後から追加されたケース用）。
-    # 添付資料ループの前に 1 回だけ読む。
-    recorded_mains = sheets_client.get_recorded_main_destinations(
-        sheet_name=profile.output_sheet_name,
-    )
+    pending_records = [
+        r for r in attachment_records
+        if f"【添付資料】{r['file_name']}" not in recorded_attachments
+    ]
+    already = len(attachment_records) - len(pending_records)
+    if already:
+        logger.info(f"記録済みのため添付資料 {already}件をスキップ")
 
-    logger.info(f"--- 添付資料パススルー: {len(attachment_records)}件 ---")
-    for record in attachment_records:
+    logger.info(f"--- 添付資料パススルー: {len(pending_records)}件 ---")
+    for record in pending_records:
         file_id = record["file_id"]
         file_name = record["file_name"]
         # 管理番号はファイル名から求め直す（旧バージョンが batch_attachments.json
@@ -1476,10 +1592,7 @@ def _process_attachments(
 
 def _has_queued_attachments() -> bool:
     """``batch_attachments.json`` にパススルー予約済みの添付資料があるか。"""
-    attachments_file = LOGS_DIR / _BATCH_ATTACHMENTS_FILE
-    return attachments_file.exists() and bool(
-        json.loads(attachments_file.read_text())
-    )
+    return bool(_load_attachment_records())
 
 
 def _mark_batches_done(target_sheet_name: str, batch_ids: list[str]) -> None:
@@ -1517,17 +1630,16 @@ def _resume_open_batches(
 
     - バッチがまだ処理中 → ``step3`` のポーリングで待つ（タイムアウト時は
       非ゼロ終了し、次回実行が再び回収から再開する）
-    - バッチが Anthropic 側に存在しない（29 日保持期限切れ等）→ ``期限切れ``
-      として記録し、ブロックせず先へ進む（該当分は再投入対象に戻る）
-    - ``_バッチ管理`` タブの読み取り失敗 → 警告して新規実行として続行
-      （fail-soft。復旧経路より新規処理の継続を優先）
+    - バッチが Anthropic 側に見つからない（削除・API キーのワークスペース変更
+      等）→ ``期限切れ`` として記録し、警告を表示して先へ進む（該当分は
+      再投入対象に戻る）
+    - ``_バッチ管理`` タブの読み取り失敗 → 停止する（「未回収なし」とみなして
+      続けると、未回収バッチの item を再投入して二重課金になり得るため）
     """
     logger = setup_logging()
-    try:
-        open_ids = sheets_client.get_open_batch_ids(profile.output_sheet_name)
-    except Exception as e:
-        logger.warning(f"未回収バッチの確認に失敗（新規実行として続行）: {e}")
-        return
+    # 読み取りに失敗したら止める（「未回収なし」とみなして続けると、この後の
+    # step1 が未回収バッチの item を再投入して二重課金になり得る）。
+    open_ids = sheets_client.get_open_batch_ids(profile.output_sheet_name)
     if not open_ids:
         return
 
@@ -1546,11 +1658,14 @@ def _resume_open_batches(
             )
             consumed.append(bid)
         except anthropic.NotFoundError:
-            logger.error(
-                f"バッチ {bid} は Anthropic 側に存在しません（29 日の保持期限"
-                f"切れ等・結果は回収不能）。期限切れとして記録し先へ進みます。"
-                f"未処理分は出力一覧シート未記録のため、この後の通常フローで"
-                f"再投入されます。"
+            report_warning(
+                "未回収のバッチが見つからないため、処理し直します",
+                f"バッチ {bid} が Anthropic 側に見つかりません（削除された、"
+                f"ANTHROPIC_API_KEY が別のワークスペースのキーに変わった等）。"
+                f"回収できないものとして記録し、未処理分はこの後の通常フローで"
+                f"投入し直します。API キーを変えたばかりなら、元のワークスペースの"
+                f"キーに戻すと、次回からは回収できる分を二重に支払わずに済みます。",
+                logger,
             )
             try:
                 sheets_client.append_batch_record(
@@ -1561,9 +1676,9 @@ def _resume_open_batches(
                 logger.warning(f"期限切れバッチの記録に失敗: {bid}: {e}")
 
     if recovered:
-        step4_generate_pdfs(
-            profile, recovered, items=None, fallback_deadline=deadline,
-        )
+        # 回収では通常モードでの生成し直しはしない（結果の無い item は出力一覧に
+        # 記録されないため、この後の step1 が Batch で投入し直す）。
+        step4_generate_pdfs(profile, recovered, items=None)
     _mark_batches_done(profile.output_sheet_name, consumed)
     logger.info(
         f"未回収バッチの回収が完了 ({len(consumed)}/{len(open_ids)}件)。"
@@ -1599,7 +1714,7 @@ def run(
     logger = setup_logging()
     logger.info("=== じっせん君コメントシステム（Batchモード）開始 ===")
 
-    if target_folder == "__list__":
+    if target_folder and discover.clean_cli_text(target_folder) == "__list__":
         discover.handle_list_mode(logger)
         return
 
@@ -1699,8 +1814,12 @@ def run(
         if results is None:
             results = _load_results_from_disk()
             logger.info(f"results を batch_results.json からロード ({len(results)}件)")
+        # 通常モードでの生成し直しは、この step=all で投入した分の結果を全部
+        # 読み込んだときだけ（手動の --step pdfs / 回収では、未読み込みの別
+        # バッチの item を二重に支払って作り直し得るため行わない）。
         step4_generate_pdfs(
-            cfg, results, items=items, fallback_deadline=poll_deadline,
+            cfg, results, items=items,
+            fallback_deadline=poll_deadline if step == "all" else None,
         )
         # 回収完了をバッチ状態管理タブに記録（fail-soft）。step=pdfs 単独実行
         # では batch_ids が空のため no-op。
