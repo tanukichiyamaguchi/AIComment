@@ -1044,7 +1044,6 @@ def step4_generate_pdfs(
             # 手編集のファイルだとフィールドが欠落し得る。KeyError で per-item
             # try の外から抜けてラン全体が死なないよう .get で防御する。
             clinic_name_from_ai = meta.get("clinic_name", "") or "unknown_clinic"
-            person_name = meta.get("person_name", "") or "unknown_person"
             sample_title = (
                 meta.get("sample_title", "") or Path(pdf_file_name).stem or "untitled"
             )
@@ -1072,6 +1071,15 @@ def step4_generate_pdfs(
                     f"（先頭が 256-16-0 / 256-04-03 / 001-01 のような管理番号でない）: "
                     f"{pdf_file_name}"
                 )
+
+            # 報告者名（個人フォルダ名）: チーム事例は参加者マスターの報告者、
+            # それ以外は AI 抽出値。どちらも無ければ unknown_person（警告ログは
+            # resolve_person_name 内）。CB-3 より前に決め、処理済みスキップの
+            # メインでも添付資料の対応表がメインと同じ個人フォルダを指すようにする。
+            person_name = run_common.resolve_person_name(
+                sheets_client, master_records, pdf_file_name, mgmt_num,
+                meta.get("person_name") or "", logger,
+            )
 
             # CB-3: Step4 開始時のスナップショットに mgmt_num が含まれていれば
             # 前回 Step4 で処理済み（Drive アップロード + Sheets 追記 + 下書き想定）。

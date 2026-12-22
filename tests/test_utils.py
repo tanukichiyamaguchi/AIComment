@@ -1,5 +1,6 @@
 """utils モジュールのテスト。"""
 
+import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -668,6 +669,23 @@ class TestSuggestSimilarNames(unittest.TestCase):
             suggest_similar_names("2026新人スタッフ育成塾第1回_追加分", ["新人スタッフ育成塾"]),
             ["新人スタッフ育成塾"],
         )
+
+
+class TestSetupLoggingSilencesPdfminer(unittest.TestCase):
+    """``setup_logging``: pdfminer の WARNING（``Could not get FontBBox …``。本番で
+    1 実行約 9,000 行）は出さず、ERROR 以上は残す。"""
+
+    def test_pdfminer_warnings_suppressed_errors_kept(self):
+        pdfminer_logger = logging.getLogger("pdfminer")
+        self.addCleanup(pdfminer_logger.setLevel, pdfminer_logger.level)
+        pdfminer_logger.setLevel(logging.NOTSET)
+
+        utils_mod.setup_logging()
+
+        # FontBBox の警告を出すロガー（pdfminer.pdffont）は親の設定を継ぐ
+        font_logger = logging.getLogger("pdfminer.pdffont")
+        self.assertFalse(font_logger.isEnabledFor(logging.WARNING))
+        self.assertTrue(font_logger.isEnabledFor(logging.ERROR))
 
 
 if __name__ == "__main__":

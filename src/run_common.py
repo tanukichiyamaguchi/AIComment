@@ -32,10 +32,16 @@ from src.errors import OperatorError, OperatorInputError, missing_secret_message
 from src.errors import report_fatal_error, report_warning
 from src.utils import extract_management_number, is_attachment_filename, setup_logging
 from src.utils import extract_clinic_number, extract_legacy_management_number
+from src.utils import is_team_filename
 from src.utils import main_number_for_attachment, mask_name, normalize_name_for_match
 
 if TYPE_CHECKING:  # 型注釈専用（実行時は import しない。上記の依存注入の方針）
     from src.sheets_client import RecordedMains
+
+
+# 報告者を特定できないときの個人フォルダ名（出力ファイル名・出力一覧 C 列にも入る）。
+# 既存の Drive フォルダ・出力一覧の行と揃えるため、値は変えないこと。
+UNKNOWN_PERSON = "unknown_person"
 
 
 class MasterSheetEmptyError(OperatorError, RuntimeError):
@@ -490,6 +496,66 @@ def resolve_clinic_name(
     return clinic_name_from_ai, False
 
 
+def resolve_person_name(
+    sheets_module: Any,
+    master_records: list[Any],
+    file_name: str,
+    mgmt_num: str,
+    person_name_from_ai: str,
+    logger: logging.Logger,
+) -> str:
+    """報告者名（個人フォルダ名・出力ファイル名・出力一覧 C 列）を決める。
+
+    1. チーム事例（``is_team_filename``）は、参加者マスターの報告者の行
+       （``lookup_participant_by_management_number``。``distribute_team_copies`` /
+       ``distribute_to_team_folder`` がチームの解決と報告者の除外に使うのと同じ行）
+       の参加者名を使う。チーム事例は本文から報告者を 1 人に決められないことが多く、
+       AI 抽出値が空だと報告者分が ``unknown_person`` フォルダに入っていた。チーム
+       事例の PDF の ``NNN-NN`` はマスターの個人番号と一致する（ユーザー確認済み）。
+       AI 抽出値と（全角/半角・空白の違いを除いて）異なるときは INFO を 1 行出す。
+    2. それ以外は AI 抽出値（空でなければ。通常の実践事例は従来どおり）。
+    3. どちらも無ければ ``UNKNOWN_PERSON`` とし、WARNING を 1 行出す。
+
+    通常の実践事例には管理番号から人を推定するフォールバックを入れない。PDF の
+    管理番号の 2 番目のセグメントは提出の通し番号で、マスターの個人番号ではない
+    （実測で約 3 割が別人になる。P-042）。
+
+    Args:
+        sheets_module: ``sheets_client``（呼び出し側からの依存注入）
+        master_records: ``read_master_records`` のスナップショット
+        file_name: 元 PDF のファイル名（チーム事例の判定と警告の表示に使う）
+        mgmt_num: 元 PDF の管理番号（``extract_management_number`` の戻り値）
+        person_name_from_ai: AI が PDF 本文から抽出した報告者名（空文字列 = 判別不能）
+
+    Returns:
+        個人フォルダ名に使う報告者名。
+    """
+    if is_team_filename(file_name):
+        reporter = sheets_module.lookup_participant_by_management_number(
+            master_records, mgmt_num,
+        )
+        if reporter is not None and reporter.participant_name:
+            master_name: str = reporter.participant_name
+            if normalize_name_for_match(master_name) != normalize_name_for_match(
+                person_name_from_ai
+            ):
+                ai_note = (
+                    mask_name(person_name_from_ai) if person_name_from_ai else "なし"
+                )
+                logger.info(
+                    f"チーム事例の報告者名を参加者マスターから設定: 管理番号 "
+                    f"{mgmt_num} → {mask_name(master_name)}（AI 抽出: {ai_note}）"
+                )
+            return master_name
+    if person_name_from_ai:
+        return person_name_from_ai
+    logger.warning(
+        f"報告者名を PDF 本文から特定できません（個人フォルダ: {UNKNOWN_PERSON}。"
+        f"必要なら正しい個人フォルダへ手動で移してください）: {file_name}"
+    )
+    return UNKNOWN_PERSON
+
+
 def distribute_team_copies(
     drive_module: Any,
     sheets_module: Any,
@@ -570,7 +636,7 @@ def distribute_team_copies(
                 f"(管理番号={member.management_number})"
             )
             continue
-        member_person_name = member.participant_name or "unknown_person"
+        member_person_name = member.participant_name or UNKNOWN_PERSON
         upload_result = drive_module.upload_pdf_to_clinic_person(
             file_path=file_path,
             output_root_folder_id=output_folder_id,
@@ -685,7 +751,14 @@ def collect_draft_item(
     """PDF アップロード成功後、Gmail 下書き用の (メール, 個人名, PDF) を
     ``draft_items`` に追加する。マスター lookup の例外は警告ログを出して
     握りつぶす（fail-soft、PDF 処理は止めない）。
+
+    ``config.ENABLE_GMAIL_DRAFTS`` が False なら何もしない（宛先のメール
+    アドレスも引かない）。下書きを作らないのに照合すると、未ヒットの WARNING
+    だけが大量に出て本物の警告を埋もれさせる（P-043）。両モードのメイン・
+    添付資料の経路はすべてここを通るため、OFF の判定はここだけで行う。
     """
+    if not config.ENABLE_GMAIL_DRAFTS:
+        return
     logger = setup_logging()
     try:
         email = sheets_module.lookup_email_by_clinic_and_person(
@@ -814,13 +887,14 @@ def create_grouped_drafts(
     例外は警告ログを出して握りつぶし、他グループの下書き作成は続行する
     （fail-soft、Gmail API の一過性エラーで全滅しないよう）。
 
-    ``config.ENABLE_GMAIL_DRAFTS=false`` のときは下書きを 1 通も作らずに戻る。
+    ``config.ENABLE_GMAIL_DRAFTS=false`` のときは下書きを 1 通も作らずに戻る
+    （``collect_draft_item`` も宛先を引かないため、``draft_items`` は空）。
     """
     logger = setup_logging()
     if not config.ENABLE_GMAIL_DRAFTS:
         logger.info(
-            f"Gmail下書きはOFF（ENABLE_GMAIL_DRAFTS=false）のため作成をスキップ"
-            f"（蓄積 {len(draft_items)}件は破棄）"
+            "Gmail下書きはOFF（ENABLE_GMAIL_DRAFTS=false）のため宛先 lookup・"
+            "下書き作成をスキップ"
         )
         return
     if not draft_items:

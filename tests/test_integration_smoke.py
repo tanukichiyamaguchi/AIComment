@@ -2149,6 +2149,7 @@ class TestMasterSheetIntegrationE2E(unittest.TestCase):
             email=email,
         )
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -2214,6 +2215,7 @@ class TestMasterSheetIntegrationE2E(unittest.TestCase):
         # read_master_records は実行全体で 1 回だけ
         self.assertEqual(mock_sheets.read_master_records.call_count, 1)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.batch_main.pdf_merger")
     @patch("src.batch_main.pdf_creator")
     @patch("src.batch_main.gmail_client")

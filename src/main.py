@@ -307,7 +307,6 @@ def run(
                     pdf_base64=pdf_base64,
                 )
                 clinic_name_from_ai = metadata["clinic_name"] or "unknown_clinic"
-                person_name = metadata["person_name"] or "unknown_person"
                 sample_title = metadata["sample_title"] or Path(file_name).stem
                 comment = metadata["comment"]
 
@@ -327,6 +326,13 @@ def run(
                         sheets_client, master_records,
                         clinic_number, clinic_name_from_ai, logger,
                     )
+                )
+                # 報告者名（個人フォルダ名）: チーム事例は参加者マスターの報告者、
+                # それ以外は AI 抽出値。どちらも無ければ unknown_person（警告ログ
+                # は resolve_person_name 内）。以後すべての個人名用途で使う。
+                person_name = run_common.resolve_person_name(
+                    sheets_client, master_records, file_name, mgmt_num,
+                    metadata["person_name"], logger,
                 )
 
                 output_filename = pdf_merger.make_output_filename(

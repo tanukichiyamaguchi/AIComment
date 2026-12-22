@@ -24,8 +24,15 @@ def setup_logging() -> logging.Logger:
 
     既に初期化済みなら再設定せずに既存ロガーを返す（多重ハンドラ防止）。
     ファイル出力は ``RotatingFileHandler`` で 100MB × 5 世代に制限する。
+
+    pdfplumber が使う pdfminer の WARNING（``Could not get FontBBox …`` 等、
+    PDF のフォント情報の不備で出るが抽出結果には影響しない）は出さない。
+    本番では 1 実行で約 9,000 行とログの半分を占め、運用者が見るべき警告を
+    埋もれさせていた（P-043）。pdfminer の ERROR 以上はそのまま出る。
     """
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
     logger = logging.getLogger("jissen_comment")
     logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))

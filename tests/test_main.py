@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import logging
 import os
 import sys
 import tempfile
@@ -24,7 +25,7 @@ from src.comment_generator import PermanentRunFailureError
 from src.discover import DiscoveredContext
 from src.errors import OperatorInputError
 from src.profile import ProfileConfig
-from src.sheets_client import RecordedMains
+from src.sheets_client import MasterRecord, RecordedMains
 
 
 def _make_profile(**overrides) -> ProfileConfig:
@@ -982,6 +983,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
             email=email,
         )
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1119,6 +1121,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
         self.assertIn("山＊", joined)
         self.assertNotIn("山田歯科", joined)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1171,6 +1174,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
         mock_drive_client.upload_pdf_to_clinic_person.assert_called_once()
         mock_sheets_client.append_output_record.assert_called_once()
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1263,6 +1267,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
         # 3 件処理しても read_master_records は 1 回だけ
         self.assertEqual(mock_sheets_client.read_master_records.call_count, 1)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1606,6 +1611,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
             for email, person, path in triples
         ]
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_single_person_single_email_uses_name_as_is(self):
         gmail = MagicMock()
         items = self._items(("a@example.com", "山田太郎", "/tmp/a.pdf"))
@@ -1615,6 +1621,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
         self.assertEqual(call.kwargs["person_name"], "山田太郎")
         self.assertEqual(call.kwargs["pdf_paths"], ["/tmp/a.pdf"])
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_multiple_persons_same_email_uses_combined_name(self):
         """同一メール × 別人 → 'X ほかN名' 形式 + WARNING。"""
         gmail = MagicMock()
@@ -1633,6 +1640,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
         )
         self.assertTrue(any("異なる個人名" in m for m in cm.output))
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_empty_email_creates_separate_draft_with_list_pdf_paths(self):
         """メール空 → 項目ごとに 1 通、pdf_paths は list でラップされる。"""
         gmail = MagicMock()
@@ -1645,6 +1653,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
         self.assertIsInstance(call.kwargs["pdf_paths"], list)
         self.assertEqual(call.kwargs["pdf_paths"], ["/tmp/a.pdf"])
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_three_persons_same_email_says_hoka_2_mei(self):
         gmail = MagicMock()
         items = self._items(
@@ -2882,6 +2891,103 @@ class TestTeamCaseDistribution(unittest.TestCase):
             mock_drive_client.upload_pdf_to_clinic_person.call_count, 1,
         )
         mock_sheets_client.find_team_members.assert_not_called()
+
+
+# 参加者マスター（本物の照合関数で引く）。チーム実践 256-04-11-0 の報告者は 256-04。
+_WP6_MASTER = (
+    MasterRecord("256-04", "A歯科", "田中太郎", "", "tanaka@example.com", "大阪4班"),
+    MasterRecord("257-01", "B歯科", "佐藤花子", "", "", "大阪4班"),
+    MasterRecord("258-02", "C歯科", "鈴木一郎", "", "", "大阪4班"),
+    MasterRecord("256-16", "A歯科", "山田次郎", "", "", ""),
+)
+
+
+class TestReporterFolderAndDraftsOffE2E(unittest.TestCase):
+    """通常モード e2e: チーム事例の報告者のフォルダ / Gmail 下書き OFF の宛先照合。"""
+
+    TEAM = "256-04-11-0【B3】チーム実践_接遇改善.pdf"
+    REGULAR = "256-16-0【B3】実践事例_医院の取り組み.pdf"
+    ATTACHMENT = "256-16-1【添付資料】補足データ.pdf"
+
+    def setUp(self):
+        patches = (*_RUN_PATCHES, patch("src.main.gmail_client"))
+        mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        (
+            _fonts, self.merger, self.creator, self.reader, self.gen,
+            self.sheets, self.drive, self.load_profile, self.gmail,
+        ) = mocks
+        self.load_profile.return_value = _make_profile()
+        self.sheets.get_processed_management_numbers.return_value = set()
+        self.sheets.get_recorded_attachment_names.return_value = set()
+
+    def _install(self, names: list[str], person_from_ai: str) -> None:
+        _install_run_mocks(
+            self.drive, self.gen, self.reader, self.creator, self.merger,
+            mock_sheets_client=self.sheets,
+            pdf_files=[{"id": f"id_{i}", "name": n} for i, n in enumerate(names)],
+        )
+        self.gen.generate_comment_with_metadata.return_value = {
+            "clinic_name": "A歯科", "person_name": person_from_ai,
+            "sample_title": "接遇改善", "comment": "コメント本文",
+        }
+        self.sheets.read_master_records.return_value = list(_WP6_MASTER)
+        for name in (
+            "lookup_clinic_name", "lookup_participant_by_management_number",
+            "find_team_members", "lookup_email_by_clinic_and_person",
+        ):
+            getattr(self.sheets, name).side_effect = getattr(sheets_client, name)
+
+    def test_team_report_without_ai_name_goes_to_master_reporter(self):
+        """AI が報告者名を取れなくても、報告者分は unknown_person ではなくマスターの
+        報告者のフォルダへ入り、報告者 + メンバー全員に 1 部ずつ届く。"""
+        self._install([self.TEAM], person_from_ai="")
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            main_module.run(test_count=0, profile_name="jissen_default")
+
+        uploads = [
+            (c.kwargs["clinic_number"], c.kwargs["person_name"])
+            for c in self.drive.upload_pdf_to_clinic_person.call_args_list
+        ]
+        self.assertEqual(
+            uploads, [("256", "田中太郎"), ("257", "佐藤花子"), ("258", "鈴木一郎")],
+        )
+        self.merger.make_output_filename.assert_called_once_with(
+            "A歯科", "田中太郎", "接遇改善",
+        )
+        record = self.sheets.append_output_record.call_args.kwargs
+        self.assertEqual(record["person_name"], "田中太郎")
+        self.assertEqual(
+            sorted(r["person_name"] for r in record["member_rows"]),
+            ["佐藤花子", "鈴木一郎"],
+        )
+        output = "\n".join(logs.output)
+        self.assertIn("チーム事例の報告者名を参加者マスターから設定", output)
+        self.assertNotIn("報告者名を PDF 本文から特定できません", output)
+
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", False)
+    def test_drafts_off_run_never_looks_up_mail(self):
+        """下書き OFF の実行では、メイン・添付資料とも宛先メールを照合しない
+        （AI の個人名がマスターに無くても、未ヒットの WARNING が出ない）。"""
+        self._install([self.REGULAR, self.ATTACHMENT], person_from_ai="甲 太郎")
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            main_module.run(test_count=0, profile_name="jissen_default")
+
+        self.assertEqual(self.drive.upload_pdf_to_clinic_person.call_count, 2)
+        self.sheets.lookup_email_by_clinic_and_person.assert_not_called()
+        self.gmail.create_draft.assert_not_called()
+        self.assertEqual(
+            [r.getMessage() for r in logs.records if r.levelno >= logging.WARNING],
+            [],
+        )
+        self.assertIn(
+            "Gmail下書きはOFF（ENABLE_GMAIL_DRAFTS=false）のため宛先 lookup・"
+            "下書き作成をスキップ",
+            [r.getMessage() for r in logs.records],
+        )
 
 
 class TestRunRidesOutSheetsOutage(unittest.TestCase):

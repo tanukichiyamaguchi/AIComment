@@ -78,6 +78,7 @@ class TestScenarioA_ExactMatch(unittest.TestCase):
     def tearDown(self):
         self._env.stop()
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.gmail_client")
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -179,6 +180,7 @@ class TestScenarioB_EmptyMaster(unittest.TestCase):
     def tearDown(self):
         self._env.stop()
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.gmail_client")
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -318,6 +320,7 @@ class TestScenarioD_MultiPDFSingleDraft(unittest.TestCase):
     def tearDown(self):
         self._env.stop()
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.gmail_client")
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -365,6 +368,7 @@ class TestScenarioD_MultiPDFSingleDraft(unittest.TestCase):
         pdf_paths = draft_call.kwargs["pdf_paths"]
         self.assertEqual(len(pdf_paths), 3)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.gmail_client")
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -423,6 +427,7 @@ class TestScenarioE_SameClinicDifferentPersons(unittest.TestCase):
     def tearDown(self):
         self._env.stop()
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.gmail_client")
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -524,6 +529,7 @@ class TestScenarioF_EmptyEmailInMaster(unittest.TestCase):
         # ヒットはするが email が空なので空文字を返す
         self.assertEqual(email, "")
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.gmail_client")
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -649,6 +655,7 @@ class TestGroupingConsistency(unittest.TestCase):
             batch_main._create_grouped_drafts_for_batch([])
             batch_mock.create_draft.assert_not_called()
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_single_email_creates_one_draft(self):
         items = self._make_items(["a@example.com"])
 
@@ -667,6 +674,7 @@ class TestGroupingConsistency(unittest.TestCase):
                 batch_mock.create_draft.call_args.kwargs["to_email"], "a@example.com"
             )
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_two_different_emails_create_two_drafts_in_both_modes(self):
         items = self._make_items(["a@example.com", "b@example.com"])
 
@@ -679,6 +687,7 @@ class TestGroupingConsistency(unittest.TestCase):
             batch_main._create_grouped_drafts_for_batch(items)
             self.assertEqual(batch_mock.create_draft.call_count, 2)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_empty_email_items_create_one_draft_each_in_both_modes(self):
         """メール空の項目は集約されず、各 PDF に 1 通の下書きが作られる。"""
         items = self._make_items(["", ""])  # 2 件とも TO 空

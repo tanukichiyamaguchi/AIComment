@@ -7,6 +7,9 @@
       添付資料（X-k）をメイン（X-0）の出力先へ振り分ける / 添付保留の通知
     - ``resolve_processed_keys``: 修正前の形式の行を考慮した処理済み判定
     - ``passthrough_attachment``: G 列（元ファイル名）と認証エラーの扱い
+    - ``resolve_person_name``: 個人フォルダ名（チーム事例はマスターの報告者）
+    - ``collect_draft_item`` / ``create_grouped_drafts``: Gmail 下書き OFF なら
+      宛先を引かない
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ from unittest.mock import MagicMock, patch
 
 from google.auth.exceptions import RefreshError
 
-from src import run_common
+from src import run_common, sheets_client
 from src.run_common import AttachmentPending, InputMains, PreFixRowTrust
 from src.sheets_client import MasterRecord, RecordedMains
 
@@ -978,6 +981,179 @@ class TestClinicFolderRecorder(unittest.TestCase):
         sheets.append_clinic_folder_record.side_effect = RefreshError("invalid_grant")
         with self.assertRaises(RefreshError):
             recorder.record("256", "佐藤歯科", "folder_256")
+
+
+class TestResolvePersonName(unittest.TestCase):
+    """``resolve_person_name``: 個人フォルダ名（報告者名）の決め方。
+
+    チーム事例は参加者マスターの報告者（チーム配布と同じ行）、通常の実践事例は
+    AI 抽出値。どちらも無ければ unknown_person + WARNING 1 行。通常の実践事例に
+    管理番号からの推定はしない（2 番目のセグメントは提出の通し番号）。
+    """
+
+    REGULAR = "256-16-0【B3】実践事例_医院の取り組み.pdf"
+    TEAM = "256-04-11-0【B3】チーム実践_接遇改善.pdf"
+    UNKNOWN_WARNING = (
+        "報告者名を PDF 本文から特定できません（個人フォルダ: unknown_person。"
+        "必要なら正しい個人フォルダへ手動で移してください）: "
+    )
+
+    @staticmethod
+    def _rec(mgmt: str, person: str) -> MasterRecord:
+        return MasterRecord(
+            management_number=mgmt, clinic_name="A歯科",
+            participant_name=person, venue="", email="", team="大阪4班",
+        )
+
+    def _team(self, records: list[MasterRecord], ai_name: str) -> str:
+        return run_common.resolve_person_name(
+            sheets_client, records, self.TEAM, "256-04-11-0", ai_name, _logger,
+        )
+
+    def test_regular_report_keeps_ai_name_without_master_lookup(self):
+        sheets = MagicMock(wraps=sheets_client)
+        with self.assertNoLogs("jissen_comment", level="INFO"):
+            name = run_common.resolve_person_name(
+                sheets, [self._rec("256-16", "佐藤花子")],
+                self.REGULAR, "256-16-0", "田中太郎", _logger,
+            )
+        self.assertEqual(name, "田中太郎")
+        sheets.lookup_participant_by_management_number.assert_not_called()
+
+    def test_regular_report_without_ai_name_is_unknown_with_one_warning(self):
+        """256-16-0 はマスターの 256-16 に前方一致するが、通常の実践事例の番号は
+        提出の通し番号なので人の推定には使わない。"""
+        sheets = MagicMock(wraps=sheets_client)
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            name = run_common.resolve_person_name(
+                sheets, [self._rec("256-16", "佐藤花子")],
+                self.REGULAR, "256-16-0", "", _logger,
+            )
+        self.assertEqual(name, "unknown_person")
+        self.assertEqual(name, run_common.UNKNOWN_PERSON)
+        sheets.lookup_participant_by_management_number.assert_not_called()
+        self.assertEqual(
+            [(r.levelname, r.getMessage()) for r in logs.records],
+            [("WARNING", self.UNKNOWN_WARNING + self.REGULAR)],
+        )
+
+    def test_team_report_without_ai_name_uses_master_reporter(self):
+        """256-04-11-0 は配布と同じ前方一致でマスターの 256-04（報告者）に当たる。"""
+        records = [self._rec("256-04", "田中太郎"), self._rec("256-16", "佐藤花子")]
+        sheets = MagicMock(wraps=sheets_client)
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            name = run_common.resolve_person_name(
+                sheets, records, self.TEAM, "256-04-11-0", "", _logger,
+            )
+        self.assertEqual(name, "田中太郎")
+        sheets.lookup_participant_by_management_number.assert_called_once_with(
+            records, "256-04-11-0",
+        )
+        self.assertEqual([r.levelname for r in logs.records], ["INFO"])
+        message = logs.records[0].getMessage()
+        self.assertIn("チーム事例の報告者名を参加者マスターから設定", message)
+        self.assertIn("田＊＊＊（AI 抽出: なし）", message)
+        self.assertNotIn("田中太郎", message)
+
+    def test_team_report_ai_name_differs_uses_master_reporter_with_masked_info(self):
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            name = self._team([self._rec("256-04", "田中太郎")], "山田花子")
+        self.assertEqual(name, "田中太郎")
+        self.assertEqual([r.levelname for r in logs.records], ["INFO"])
+        message = logs.records[0].getMessage()
+        self.assertIn("田＊＊＊（AI 抽出: 山＊＊＊）", message)
+        self.assertNotIn("田中太郎", message)
+        self.assertNotIn("山田花子", message)
+
+    def test_team_report_same_name_modulo_spaces_logs_nothing(self):
+        for ai_name in ("田中太郎", "田中 太郎", "田中　太郎"):
+            with self.subTest(ai_name=ai_name):
+                with self.assertNoLogs("jissen_comment", level="INFO"):
+                    name = self._team([self._rec("256-04", "田中太郎")], ai_name)
+                self.assertEqual(name, "田中太郎")
+
+    def test_team_reporter_not_in_master_falls_back_to_ai_name(self):
+        with self.assertNoLogs("jissen_comment", level="INFO"):
+            name = self._team([self._rec("257-01", "佐藤花子")], "田中太郎")
+        self.assertEqual(name, "田中太郎")
+
+    def test_team_reporter_not_in_master_and_no_ai_name_is_unknown(self):
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            name = self._team([self._rec("257-01", "佐藤花子")], "")
+        self.assertEqual(name, "unknown_person")
+        self.assertEqual(
+            [(r.levelname, r.getMessage()) for r in logs.records],
+            [("WARNING", self.UNKNOWN_WARNING + self.TEAM)],
+        )
+
+    def test_master_row_without_participant_name_falls_back(self):
+        records = [self._rec("256-04", "")]
+        with self.assertNoLogs("jissen_comment", level="INFO"):
+            self.assertEqual(self._team(records, "田中太郎"), "田中太郎")
+        with self.assertLogs("jissen_comment", level="WARNING"):
+            self.assertEqual(self._team(records, ""), "unknown_person")
+
+
+class TestCollectDraftItemToggle(unittest.TestCase):
+    """``collect_draft_item``: Gmail 下書きが OFF なら宛先のメールアドレスを引かない
+    （未ヒットの WARNING を出さない）。ON の挙動は従来どおり。"""
+
+    PDF = Path("/tmp/out.pdf")
+
+    def _collect(self, sheets: MagicMock, draft_items: list) -> None:
+        run_common.collect_draft_item(
+            draft_items, [], sheets,
+            clinic_number="256", person_name="田中太郎", pdf_path=self.PDF,
+        )
+
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", False)
+    def test_off_no_lookup_no_log_nothing_appended(self):
+        sheets = MagicMock()
+        draft_items: list = []
+        with self.assertNoLogs("jissen_comment", level="INFO"):
+            self._collect(sheets, draft_items)
+        sheets.lookup_email_by_clinic_and_person.assert_not_called()
+        self.assertEqual(draft_items, [])
+
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
+    def test_on_looks_up_email_and_appends(self):
+        sheets = MagicMock()
+        sheets.lookup_email_by_clinic_and_person.return_value = "tanaka@example.com"
+        draft_items: list = []
+        with self.assertNoLogs("jissen_comment", level="WARNING"):
+            self._collect(sheets, draft_items)
+        sheets.lookup_email_by_clinic_and_person.assert_called_once_with(
+            [], "256", "田中太郎",
+        )
+        self.assertEqual(draft_items, [{
+            "email": "tanaka@example.com", "person_name": "田中太郎",
+            "pdf_path": self.PDF, "clinic_number": "256",
+        }])
+
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
+    def test_on_unregistered_email_warns_and_appends_empty_to(self):
+        sheets = MagicMock()
+        sheets.lookup_email_by_clinic_and_person.return_value = ""
+        draft_items: list = []
+        with self.assertLogs("jissen_comment", level="WARNING") as logs:
+            self._collect(sheets, draft_items)
+        output = "\n".join(logs.output)
+        self.assertIn("メール未ヒット → 宛先空で下書き予定", output)
+        self.assertNotIn("田中太郎", output)
+        self.assertEqual(len(draft_items), 1)
+        self.assertEqual(draft_items[0]["email"], "")
+
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", False)
+    def test_create_grouped_drafts_off_says_lookup_and_drafts_skipped(self):
+        gmail = MagicMock()
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            run_common.create_grouped_drafts([], gmail)
+        gmail.create_draft.assert_not_called()
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["Gmail下書きはOFF（ENABLE_GMAIL_DRAFTS=false）のため宛先 lookup・"
+             "下書き作成をスキップ"],
+        )
 
 
 if __name__ == "__main__":
