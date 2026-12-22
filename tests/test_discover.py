@@ -321,6 +321,125 @@ class TestResolveContext(unittest.TestCase):
                 self.assertEqual(ctx.input_folder_id, "input_id_q1")
                 self.assertEqual(ctx.target_folder_name, "2024_Q1_実践事例")
 
+    def test_exact_name_with_edge_brackets_resolves(self):
+        """名前の端に 「」『』 などがあるフォルダも、そのままの名前で選べる（実在する
+        フォルダ名との一致を、囲みの引用符を外すより先に試す）。囲みの組だけを外す
+        ので、それを引用符で囲んだ入力も同じフォルダになる。"""
+        self.mock_list_tabs.return_value = {
+            "参加者マスター(経営塾)": 10, "参加者マスター(スパスタ)": 5,
+        }
+        cases = [
+            # (入力, Drive 上のフォルダ名)
+            ("経営塾「実践編」", "経営塾「実践編」"),
+            ("『スパスタ』育成塾", "『スパスタ』育成塾"),
+            (" 経営塾「実践編」 ", "経営塾「実践編」"),
+            ("「経営塾「実践編」」", "経営塾「実践編」"),
+            ('"『スパスタ』育成塾"', "『スパスタ』育成塾"),
+            ("「経営塾」", "経営塾"),
+            (' "経営塾" ', "経営塾"),
+        ]
+        for value, folder_name in cases:
+            with self.subTest(value=value):
+                service = self._service_with_folders([
+                    {"id": "input_id", "name": folder_name},
+                    {"id": "other_id", "name": "経営塾ベーシック"},
+                ])
+                ctx = discover.resolve_context(
+                    target_folder=value,
+                    input_root_id="input_root",
+                    output_root_id="output_root",
+                    spreadsheet_id="spreadsheet_xxx",
+                    service_drive=service,
+                )
+                self.assertEqual(ctx.input_folder_id, "input_id")
+                self.assertEqual(ctx.target_folder_name, folder_name)
+
+    def test_exact_name_wins_over_quote_stripping(self):
+        """「経営塾」と 経営塾 の両方があれば、入力どおりの名前のフォルダを選ぶ。"""
+        self.mock_list_tabs.return_value = {"参加者マスター(経営塾)": 10}
+        for value, expected_id in (("「経営塾」", "quoted_id"), ("経営塾", "plain_id")):
+            with self.subTest(value=value):
+                service = self._service_with_folders([
+                    {"id": "plain_id", "name": "経営塾"},
+                    {"id": "quoted_id", "name": "「経営塾」"},
+                ])
+                ctx = discover.resolve_context(
+                    target_folder=value,
+                    input_root_id="input_root",
+                    output_root_id="output_root",
+                    spreadsheet_id="spreadsheet_xxx",
+                    service_drive=service,
+                )
+                self.assertEqual(ctx.input_folder_id, expected_id)
+
+    def test_url_inside_input_is_never_echoed(self):
+        """URL を含む入力（<…>・前置き・?usp=sharing 付き）も URL として扱い、
+        メッセージ（実行画面の Summary に残る）に URL・Drive の ID を出さない。"""
+        for value in (
+            "<https://drive.google.com/drive/folders/ROOT_FOLDER_ID>",
+            "URL: https://drive.google.com/drive/folders/ROOT_FOLDER_ID",
+            "フォルダ https://drive.google.com/drive/folders/ROOT_FOLDER_ID?usp=sharing",
+        ):
+            with self.subTest(value=value):
+                service = self._service_with_folders([
+                    {"id": "child", "name": "2024_Q1_実践事例"},
+                ])
+                with self.assertRaises(OperatorInputError) as cm:
+                    discover.resolve_context(
+                        target_folder=value,
+                        input_root_id="ROOT_FOLDER_ID",
+                        output_root_id="output_root",
+                        spreadsheet_id="spreadsheet_xxx",
+                        service_drive=service,
+                    )
+                message = str(cm.exception)
+                self.assertNotIn("ROOT_FOLDER_ID", message)
+                self.assertNotIn("https://", message)
+                self.assertIn("URL（drive.google.com）", message)
+                self.assertIn("- 2024_Q1_実践事例", message)
+
+    def test_drive_folder_url_inside_input_resolves(self):
+        """直下フォルダの Drive URL は、前後に文字や <> があってもそのフォルダに解決。"""
+        for value in (
+            "<https://drive.google.com/drive/folders/input_id_q2>",
+            "URL: https://drive.google.com/drive/folders/input_id_q2",
+            "フォルダ https://drive.google.com/drive/folders/input_id_q2?usp=sharing",
+        ):
+            with self.subTest(value=value):
+                service = self._service_with_folders([
+                    {"id": "input_id_q1", "name": "2024_Q1_実践事例"},
+                    {"id": "input_id_q2", "name": "2024_Q2_実践事例"},
+                ])
+                ctx = discover.resolve_context(
+                    target_folder=value,
+                    input_root_id="input_root",
+                    output_root_id="output_root",
+                    spreadsheet_id="spreadsheet_xxx",
+                    service_drive=service,
+                )
+                self.assertEqual(ctx.input_folder_id, "input_id_q2")
+
+    def test_drive_id_in_not_found_message_is_masked(self):
+        """フォルダ ID らしい並び（20 文字以上の英数字・_・-）はメッセージで（ID）に伏せる。"""
+        drive_id = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456"
+        for value in (drive_id, f"経営塾 {drive_id}"):
+            with self.subTest(value=value):
+                service = self._service_with_folders([
+                    {"id": "child", "name": "2024_Q1_実践事例"},
+                ])
+                with self.assertRaises(OperatorInputError) as cm:
+                    discover.resolve_context(
+                        target_folder=value,
+                        input_root_id="input_root",
+                        output_root_id="output_root",
+                        spreadsheet_id="spreadsheet_xxx",
+                        service_drive=service,
+                    )
+                message = str(cm.exception)
+                self.assertNotIn(drive_id, message)
+                self.assertIn("（ID）", message)
+                self.assertIn("見つかりません", message)
+
     def test_drive_folder_url_of_direct_child_resolves(self):
         """直下フォルダの Drive URL（/folders/<id> / ?id=<id>）はそのフォルダに解決。"""
         for url in (
@@ -768,6 +887,39 @@ class TestResolveMasterSheetName(unittest.TestCase):
         self.assertIn("向きが逆", message)
         self.assertIn("名前が最も近いタブ", message)
 
+    def test_empty_variant_does_not_hide_populated_tab_of_same_seminar(self):
+        """正規化後に同じセミナー名になるタブ（全角/半角の表記揺れ）では、空のタブが
+        参加者の入ったタブを隠さない（タブの並び順によらず、件数の多いタブを使う）。"""
+        populated = "参加者マスター(新人育成塾2026)"
+        empty = "参加者マスター(新人育成塾２０２６)"
+        for tab_counts in ({populated: 120, empty: 0}, {empty: 0, populated: 120}):
+            with self.subTest(order=list(tab_counts)):
+                self.assertEqual(
+                    discover.resolve_master_sheet_name("新人育成塾2026_Q1", tab_counts),
+                    populated,
+                )
+
+    def test_all_empty_variants_stop_with_true_hints(self):
+        """同じセミナー名のタブがすべて空なら従来どおり停止（後のタブを空の一致タブ
+        として示す）。「削除すると…」は残る表記揺れのタブを示し、同じセミナー名の
+        タブを「向きが逆」とは言わない。"""
+        with self.assertRaises(MasterSheetEmptyError) as cm:
+            discover.resolve_master_sheet_name(
+                target_folder_name="新人育成塾2026",
+                tab_counts={
+                    "参加者マスター(新人育成塾2026)": 0,
+                    "参加者マスター(新人育成塾２０２６)": 0,
+                },
+            )
+        message = str(cm.exception)
+        self.assertIn(
+            "- 参加者マスター(新人育成塾２０２６) … 0件 ← 一致したが空（不要なら削除、"
+            "使うなら参加者を入力）。削除すると「参加者マスター(新人育成塾2026)」（0件）が"
+            "使われます", message,
+        )
+        self.assertNotIn("あてはまるタブはなくなります", message)
+        self.assertNotIn("向きが逆", message)
+
 
 class TestResolveContextUsesMasterTabNameResolver(unittest.TestCase):
     """``resolve_context`` が既存マスタータブを列挙し、名寄せ結果を
@@ -982,8 +1134,22 @@ class TestCleanCliText(unittest.TestCase):
             discover.clean_cli_text("新人「基礎」育成塾 2026"), "新人「基礎」育成塾 2026",
         )
 
+    def test_strips_only_enclosing_pairs(self):
+        """外すのは前後で組になっている引用符だけ（名前の端の括弧は残す）。"""
+        cases = {
+            "経営塾「実践編」": "経営塾「実践編」",
+            "『スパスタ』育成塾": "『スパスタ』育成塾",
+            '"経営塾「実践編」"': "経営塾「実践編」",
+            "「経営塾「実践編」」": "経営塾「実践編」",
+            "”経営塾”": "経営塾",  # IME で両側が同じ向きになった “ ”
+            '“経営塾"': "経営塾",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(discover.clean_cli_text(raw), expected)
+
     def test_only_quotes_or_spaces_become_empty(self):
-        for raw in ("", "   ", '""', "「」", " 『 』 "):
+        for raw in ("", "   ", '""', "「」", " 『 』 ", '"', "「", " 」」 "):
             with self.subTest(raw=raw):
                 self.assertEqual(discover.clean_cli_text(raw), "")
 

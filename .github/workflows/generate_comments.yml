@@ -50,6 +50,9 @@ permissions:
 # 同一 PDF が重複処理 → Drive/Sheets/Gmail で重複作成 を防ぐ、P-023）。
 # 後発実行はキューに入り、先発実行が終わってから走る（cancel-in-progress: false）。
 concurrency:
+  # グループ名は target_folder の入力値そのもの。同じフォルダでも書き方（URL・
+  # 引用符・全角/半角）が違うと別グループになり、同時実行の防止が効かない
+  # （同じフォルダを同時に 2 回実行しないこと。README「使い方（毎回）」にも記載）。
   group: generate-comments-${{ inputs.target_folder || inputs.profile || 'jissen_default' }}
   cancel-in-progress: false
 

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import re
 import socket
 import ssl
 import unittest
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httplib2
@@ -12,6 +16,7 @@ from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.errors import HttpError
 
 from src import sheets_client
+from src.utils import extract_legacy_management_number
 
 
 def _build_service_with_sheets(existing_sheet_titles: list[str]) -> MagicMock:
@@ -56,7 +61,7 @@ class TestAppendOutputRecord(unittest.TestCase):
 
         # ヘッダー書き込み + データ追加 の両方が values.update / values.append で呼ばれた
         update_call = service.spreadsheets.return_value.values.return_value.update.call_args
-        self.assertIn("出力一覧!A1:G1", update_call.kwargs["range"])
+        self.assertIn("'出力一覧'!A1:G1", update_call.kwargs["range"])
         header_values = update_call.kwargs["body"]["values"][0]
         self.assertEqual(
             header_values,
@@ -67,7 +72,7 @@ class TestAppendOutputRecord(unittest.TestCase):
         )
 
         append_call = service.spreadsheets.return_value.values.return_value.append.call_args
-        self.assertIn("出力一覧!A:G", append_call.kwargs["range"])
+        self.assertIn("'出力一覧'!A:G", append_call.kwargs["range"])
         appended_row = append_call.kwargs["body"]["values"][0]
         self.assertEqual(
             appended_row,
@@ -160,7 +165,7 @@ class TestAppendOutputRecord(unittest.TestCase):
         )
 
         append_call = service.spreadsheets.return_value.values.return_value.append.call_args
-        self.assertEqual(append_call.kwargs["range"], "出力一覧!A:G")
+        self.assertEqual(append_call.kwargs["range"], "'出力一覧'!A:G")
         appended_row = append_call.kwargs["body"]["values"][0]
         self.assertEqual(len(appended_row), 7)
         self.assertEqual(appended_row[0], "000123")
@@ -216,7 +221,7 @@ class TestAppendOutputRecord(unittest.TestCase):
         service.spreadsheets.return_value.batchUpdate.assert_not_called()
         update = service.spreadsheets.return_value.values.return_value.update
         update.assert_called_once()
-        self.assertEqual(update.call_args.kwargs["range"], "出力一覧!A1:G1")
+        self.assertEqual(update.call_args.kwargs["range"], "'出力一覧'!A1:G1")
         self.assertEqual(
             update.call_args.kwargs["body"]["values"][0],
             list(sheets_client._OUTPUT_HEADER),
@@ -289,7 +294,7 @@ class TestGetProcessedManagementNumbers(unittest.TestCase):
         self.assertEqual(result, {"001-01-0", "001-01-1", "002-03-4"})
         # A2:A（ヘッダー除外）で取得していること
         get_call = service.spreadsheets.return_value.values.return_value.get.call_args
-        self.assertEqual(get_call.kwargs["range"], "出力一覧!A2:A")
+        self.assertEqual(get_call.kwargs["range"], "'出力一覧'!A2:A")
 
     @patch("src.sheets_client.get_sheets_service")
     def test_excludes_empty_and_whitespace_cells(self, mock_get_service):
@@ -394,7 +399,7 @@ class TestAppendClinicFolderRecord(unittest.TestCase):
 
         # ヘッダーは 3 列（医院番号 / 医院名 / 医院フォルダURL）、range は A1:C1
         update_call = service.spreadsheets.return_value.values.return_value.update.call_args
-        self.assertIn("出力一覧_医院!A1:C1", update_call.kwargs["range"])
+        self.assertIn("'出力一覧_医院'!A1:C1", update_call.kwargs["range"])
         self.assertEqual(
             update_call.kwargs["body"]["values"][0],
             ["医院番号", "医院名", "医院フォルダURL"],
@@ -402,7 +407,7 @@ class TestAppendClinicFolderRecord(unittest.TestCase):
 
         # データ行は A:C に append
         append_call = service.spreadsheets.return_value.values.return_value.append.call_args
-        self.assertIn("出力一覧_医院!A:C", append_call.kwargs["range"])
+        self.assertIn("'出力一覧_医院'!A:C", append_call.kwargs["range"])
         appended_row = append_call.kwargs["body"]["values"][0]
         self.assertEqual(
             appended_row,
@@ -536,7 +541,7 @@ class TestGetRecordedClinicNumbers(unittest.TestCase):
 
         self.assertEqual(result, {"001", "002", "00123"})
         get_call = service.spreadsheets.return_value.values.return_value.get.call_args
-        self.assertEqual(get_call.kwargs["range"], "出力一覧_医院!A2:A")
+        self.assertEqual(get_call.kwargs["range"], "'出力一覧_医院'!A2:A")
 
     @patch("src.sheets_client.get_sheets_service")
     def test_excludes_empty_and_whitespace_cells(self, mock_get_service):
@@ -623,7 +628,7 @@ class TestAppendTeamFolderRecord(unittest.TestCase):
 
         # ヘッダーは 2 列（チーム名 / チームフォルダURL）、range は A1:B1
         update_call = service.spreadsheets.return_value.values.return_value.update.call_args
-        self.assertIn("出力一覧_チーム!A1:B1", update_call.kwargs["range"])
+        self.assertIn("'出力一覧_チーム'!A1:B1", update_call.kwargs["range"])
         self.assertEqual(
             update_call.kwargs["body"]["values"][0],
             ["チーム名", "チームフォルダURL"],
@@ -631,7 +636,7 @@ class TestAppendTeamFolderRecord(unittest.TestCase):
 
         # データ行は A:B に append、RAW で書き込む
         append_call = service.spreadsheets.return_value.values.return_value.append.call_args
-        self.assertIn("出力一覧_チーム!A:B", append_call.kwargs["range"])
+        self.assertIn("'出力一覧_チーム'!A:B", append_call.kwargs["range"])
         self.assertEqual(
             append_call.kwargs["body"]["values"][0],
             ["大阪4班", "https://drive.google.com/drive/folders/team_abc"],
@@ -686,7 +691,7 @@ class TestGetRecordedTeamNames(unittest.TestCase):
 
         self.assertEqual(result, {"大阪4班", "大阪7班", "大阪1班"})
         get_call = service.spreadsheets.return_value.values.return_value.get.call_args
-        self.assertEqual(get_call.kwargs["range"], "出力一覧_チーム!A2:A")
+        self.assertEqual(get_call.kwargs["range"], "'出力一覧_チーム'!A2:A")
 
     @patch("src.sheets_client.get_sheets_service")
     def test_returns_empty_set_when_sheet_not_created(self, mock_get_service):
@@ -753,6 +758,117 @@ _RATE_LIMIT_403_LIST_SHAPE = (
     b'[{"error": {"code": 403, "message": "Rate Limit Exceeded",'
     b' "errors": {"reason": "rateLimitExceeded"}}}]'
 )
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 範囲を API と同じく読むメモリ上の Sheets（タブ名の引用符・タブ作成の再試行の検証用）
+# ─────────────────────────────────────────────────────────────────────
+
+# A1 記法の範囲: ``'タブ名'!セル``（タブ名の中の ' は ''）か、引用符なしの ``タブ名!セル``。
+# Sheets API は ' や ! を含むタブ名を、引用符で囲まない範囲では読めない（HTTP 400）。
+_A1_RANGE = re.compile(
+    r"^(?:'((?:[^']|'')+)'|([^'!]+))!([A-Z])(\d*)(?::([A-Z])(\d*))?$"
+)
+
+
+def _unparsable_range() -> HttpError:
+    """読めない範囲・無いタブの範囲への HTTP 400（Sheets API と同じ）。"""
+    return _http_error(400, b'{"error": {"code": 400, "message": "Unable to parse range"}}')
+
+
+def _already_exists(title: str) -> HttpError:
+    """addSheet で同名のタブがあるときの HTTP 400（Sheets API と同じ文面）。"""
+    message = (
+        f'Invalid requests[0].addSheet: A sheet with the name "{title}" already exists.'
+        " Please enter another name."
+    )
+    return _http_error(400, json.dumps({"error": {"code": 400, "message": message}}).encode())
+
+
+def _lazy_request(run: Callable[[], Any]) -> MagicMock:
+    """``execute()`` のたびに ``run()`` を呼ぶリクエスト（再試行のたびに評価し直す）。"""
+    request = MagicMock()
+    request.execute.side_effect = lambda *args, **kwargs: run()
+    return request
+
+
+def _fake_sheets(tabs: dict[str, list[list[str]]]) -> MagicMock:
+    """``tabs``（タブ名 → 行のリスト）をメモリ上に持つ Sheets サービスのモック。
+
+    範囲は API と同じく読む（引用符で囲まれていない ' や ! を含むタブ名・無いタブは
+    HTTP 400）。values.get / batchGet は範囲の行・列を返し、values.update は範囲の
+    位置へ書き、values.append は末尾に足し、batchUpdate の addSheet はタブを作る
+    （同名のタブがあれば ``_already_exists``）。
+    """
+    service = MagicMock()
+    spreadsheets = service.spreadsheets.return_value
+    values = spreadsheets.values.return_value
+
+    def _locate(range_: str) -> tuple[list[list[str]], int, int | None, int, int]:
+        """範囲 → (タブの行, 先頭行, 末尾行の次 or None, 先頭列, 末尾列の次)。"""
+        match = _A1_RANGE.match(range_)
+        if match is None:
+            raise _unparsable_range()
+        quoted, plain, first_col, first_row, last_col, last_row = match.groups()
+        title = plain if quoted is None else quoted.replace("''", "'")
+        if title not in tabs:
+            raise _unparsable_range()
+        top = int(first_row) - 1 if first_row else 0
+        if last_col is None:  # 1 セル（例 D2）
+            bottom = top + 1 if first_row else None
+        else:
+            bottom = int(last_row) if last_row else None
+        left = ord(first_col) - ord("A")
+        right = ord(last_col or first_col) - ord("A") + 1
+        return tabs[title], top, bottom, left, right
+
+    def _read(range_: str) -> list[list[str]]:
+        rows, top, bottom, left, right = _locate(range_)
+        return [list(row[left:right]) for row in rows[top:bottom]]
+
+    def _get(range_: str) -> dict:
+        rows = _read(range_)
+        return {"values": rows} if rows else {}  # 空なら API も values を返さない
+
+    def _write(range_: str, body: dict) -> dict:
+        rows, top, _bottom, left, _right = _locate(range_)
+        for offset, new_row in enumerate(body["values"]):
+            while len(rows) <= top + offset:
+                rows.append([])
+            row = rows[top + offset]
+            row.extend([""] * (left - len(row)))
+            row[left:left + len(new_row)] = list(new_row)
+        return {}
+
+    def _append(range_: str, body: dict) -> dict:
+        rows = _locate(range_)[0]
+        rows.extend(list(row) for row in body["values"])
+        return {}
+
+    def _add_sheet(body: dict) -> dict:
+        title = body["requests"][0]["addSheet"]["properties"]["title"]
+        if title in tabs:
+            raise _already_exists(title)
+        tabs[title] = []
+        return {}
+
+    spreadsheets.get.side_effect = lambda **kw: _lazy_request(
+        lambda: {"sheets": [{"properties": {"title": t}} for t in tabs]}
+    )
+    spreadsheets.batchUpdate.side_effect = lambda **kw: _lazy_request(
+        lambda: _add_sheet(kw["body"])
+    )
+    values.get.side_effect = lambda **kw: _lazy_request(lambda: _get(kw["range"]))
+    values.batchGet.side_effect = lambda **kw: _lazy_request(
+        lambda: {"valueRanges": [{"values": _read(r)} for r in kw["ranges"]]}
+    )
+    values.update.side_effect = lambda **kw: _lazy_request(
+        lambda: _write(kw["range"], kw["body"])
+    )
+    values.append.side_effect = lambda **kw: _lazy_request(
+        lambda: _append(kw["range"], kw["body"])
+    )
+    return service
 
 
 class _FakeClock:
@@ -1011,7 +1127,8 @@ class TestSheetsExecuteRetry(unittest.TestCase):
 class TestSetupReadsBeforeWriteUseWriteBudget(unittest.TestCase):
     """追記の直前にタブを準備する読み取り（タブ一覧・ヘッダー行）は書き込みと同じ
     15 分の枠で再試行する（2 分で諦めると、Drive 保存済みの PDF の記録が落ちる）。
-    実行開始時に読む参加者マスターは 2 分のまま。
+    再投入（二重課金）を防ぐ未回収バッチの確認も同じ枠。実行開始時に読む参加者
+    マスターは 2 分のまま。
     """
 
     def setUp(self):
@@ -1107,10 +1224,36 @@ class TestSetupReadsBeforeWriteUseWriteBudget(unittest.TestCase):
                 )
                 append = spreadsheets.values.return_value.append
                 append.assert_called_once()
-                self.assertTrue(append.call_args.kwargs["range"].startswith(f"{title}!"))
+                self.assertTrue(append.call_args.kwargs["range"].startswith(f"'{title}'!"))
                 self.assertEqual(self.clock.now - started, 2 * 208)
                 # 準備の読み取りは throttle しない（追記の 1 回だけ）
                 self.assertEqual(self.throttle.call_count, 1)
+
+    def test_open_batch_lookup_rides_out_storm_longer_than_read_budget(self):
+        """未回収バッチの確認（再投入 = 二重課金の防止）は 2 分で諦めない。"""
+        service = MagicMock()
+        spreadsheets = service.spreadsheets.return_value
+        # タブ一覧・状態行の読み取りが、それぞれ 60 秒のタイムアウト 3 回の後に成功
+        spreadsheets.get.return_value.execute = self._stormy(
+            {"sheets": [{"properties": {"title": sheets_client.BATCH_STATE_SHEET_NAME}}]}, 3,
+        )
+        spreadsheets.values.return_value.get.return_value.execute = self._stormy(
+            {"values": [["2026-12-01 10:00:00", "出力一覧", "msgbatch_1",
+                         sheets_client.BATCH_STATE_SUBMITTED]]}, 3,
+        )
+        started = self.clock.now
+
+        with patch.object(sheets_client, "get_sheets_service", return_value=service):
+            open_ids = sheets_client.get_open_batch_ids("出力一覧", spreadsheet_id="sid")
+
+        self.assertEqual(open_ids, ["msgbatch_1"])
+        self.assertEqual(spreadsheets.get.return_value.execute.call_count, 4)
+        self.assertEqual(
+            spreadsheets.values.return_value.get.return_value.execute.call_count, 4,
+        )
+        # 2 分の枠なら 2 回目の失敗（経過 124 秒）で送出していた
+        self.assertEqual(self.clock.now - started, 2 * 208)
+        self.throttle.assert_not_called()  # 読み取りは throttle しない
 
     def test_master_setup_read_at_run_start_keeps_read_budget(self):
         """実行開始時の参加者マスター（タブが無ければ作る）は 2 分で諦める。"""
@@ -1126,6 +1269,106 @@ class TestSetupReadsBeforeWriteUseWriteBudget(unittest.TestCase):
             service.spreadsheets.return_value.get.return_value.execute.call_count, 2,
         )
         self.assertEqual(self.clock.now - 10_000.0, 124.0)  # 60 + 4 + 60
+
+
+class TestAddSheetCommittedButResponseLost(unittest.TestCase):
+    """タブの作成（addSheet）がサーバーで反映された後に応答が失われる（タイムアウト /
+    5xx）と、``_execute`` の再試行は恒久エラーの 400「already exists」になる。タブ一覧を
+    読み直してタブがあれば作成済みとして続ける（新しいタブの最初の記録を落とさない。
+    その PDF は Drive に保存済み）。
+    """
+
+    def setUp(self):
+        self.clock = _FakeClock()
+        self.tabs: dict[str, list[list[str]]] = {}
+        self.service = _fake_sheets(self.tabs)
+        for p in (
+            patch.object(sheets_client, "time", self.clock),
+            patch.object(sheets_client.random, "uniform", return_value=1.0),
+            patch.object(sheets_client, "_throttle_sheets_write"),
+            patch.object(sheets_client, "get_sheets_service", return_value=self.service),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.add_sheet_attempts = 0
+
+    def _add_sheet_fails_with(self, first_error: Callable[[str], BaseException]) -> None:
+        """addSheet の 1 回目は ``first_error(タイトル)`` を送出し、以降は通常どおり。"""
+
+        def _add_sheet(**kwargs):
+            title = kwargs["body"]["requests"][0]["addSheet"]["properties"]["title"]
+
+            def run():
+                self.add_sheet_attempts += 1
+                if title in self.tabs:
+                    raise _already_exists(title)
+                if self.add_sheet_attempts == 1:
+                    raise first_error(title)
+                self.tabs[title] = []
+                return {}
+
+            return _lazy_request(run)
+
+        self.service.spreadsheets.return_value.batchUpdate.side_effect = _add_sheet
+
+    def _append_first_record(self) -> None:
+        sheets_client.append_output_record(
+            management_number="256-16-0", clinic_name="三浦歯科医院",
+            person_name="白川 蓮", sample_name="接遇改善", drive_url="url",
+            spreadsheet_id="sid", sheet_name="新セミナー",
+            processed_at="2026-12-01 10:00:00",
+            source_file_name="256-16-0【B3】実践事例_接遇改善.pdf",
+        )
+
+    def test_first_record_on_new_tab_is_written(self):
+        def _committed_then_response_lost(title: str) -> BaseException:
+            self.tabs[title] = []  # 作成はサーバーで反映された
+            return TimeoutError("The read operation timed out")  # が、応答は失われた
+
+        self._add_sheet_fails_with(_committed_then_response_lost)
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            self._append_first_record()
+
+        self.assertEqual(self.tabs["新セミナー"], [
+            list(sheets_client._OUTPUT_HEADER),
+            ["256-16-0", "三浦歯科医院", "白川 蓮", "接遇改善", "url",
+             "2026-12-01 10:00:00", "256-16-0【B3】実践事例_接遇改善.pdf"],
+        ])
+        self.assertEqual(self.add_sheet_attempts, 2)  # 応答の喪失 → 再試行で 400
+        # タブ一覧を読み直して作成済みを確かめた（最初の確認 + 読み直し）
+        self.assertEqual(self.service.spreadsheets.return_value.get.call_count, 2)
+        self.assertIn("作成済みを確認", "\n".join(logs.output))
+
+    def test_other_400_from_add_sheet_is_raised(self):
+        """「already exists」以外の 400 は従来どおり送出する（タブ一覧も読み直さない）。"""
+        error = _http_error(
+            400,
+            b'{"error": {"code": 400, "message": "Invalid requests[0].addSheet:'
+            b' Sheet name is invalid."}}',
+        )
+        self._add_sheet_fails_with(lambda title: error)
+
+        with self.assertRaises(HttpError) as cm:
+            self._append_first_record()
+
+        self.assertIs(cm.exception, error)
+        self.assertNotIn("新セミナー", self.tabs)
+        self.assertEqual(self.service.spreadsheets.return_value.get.call_count, 1)
+        self.service.spreadsheets.return_value.values.return_value.append.assert_not_called()
+
+    def test_already_exists_but_not_listed_is_raised(self):
+        """「already exists」でも読み直したタブ一覧に無ければ作成済みとみなさない
+        （例: 大文字小文字だけが違う既存タブとの衝突）。"""
+        self._add_sheet_fails_with(_already_exists)
+
+        with self.assertRaises(HttpError) as cm:
+            self._append_first_record()
+
+        self.assertIn("already exists", cm.exception.reason)
+        self.assertNotIn("新セミナー", self.tabs)
+        self.assertEqual(self.service.spreadsheets.return_value.get.call_count, 2)
+        self.service.spreadsheets.return_value.values.return_value.append.assert_not_called()
 
 
 class TestEverySheetsCallGoesThroughExecute(unittest.TestCase):
@@ -1272,7 +1515,7 @@ class TestAppendOutputRecordMemberRows(unittest.TestCase):
 
         append = service.spreadsheets.return_value.values.return_value.append
         append.assert_called_once()
-        self.assertEqual(append.call_args.kwargs["range"], "出力一覧!A:G")
+        self.assertEqual(append.call_args.kwargs["range"], "'出力一覧'!A:G")
         rows = append.call_args.kwargs["body"]["values"]
         self.assertEqual(
             [row[1:5] for row in rows],
@@ -1407,7 +1650,7 @@ class TestReadMasterRecords(unittest.TestCase):
         )
         update_call = service.spreadsheets.return_value.values.return_value.update.call_args
         # F 列「所属チーム」追加（Phase 24）でヘッダーは 6 列
-        self.assertIn("参加者マスター!A1:F1", update_call.kwargs["range"])
+        self.assertIn("'参加者マスター'!A1:F1", update_call.kwargs["range"])
         self.assertEqual(
             update_call.kwargs["body"]["values"][0],
             ["管理番号", "医院名", "参加者名", "申し込み会場", "メールアドレス", "所属チーム"],
@@ -2147,7 +2390,7 @@ class TestAppendCompletionMarker(unittest.TestCase):
         )
 
         append_call = service.spreadsheets.return_value.values.return_value.append.call_args
-        self.assertIn("出力一覧!A:F", append_call.kwargs["range"])
+        self.assertIn("'出力一覧'!A:F", append_call.kwargs["range"])
         row = append_call.kwargs["body"]["values"][0]
         # 1 列目は「完了」、2 列目は日時、3 列目はサマリー、残りは空
         self.assertEqual(row[0], "完了")
@@ -2264,9 +2507,13 @@ class TestListMasterSheetTabs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sheets_client.list_master_sheet_tabs()
 
-    @patch("src.sheets_client.get_sheets_service")
-    def test_count_matches_read_master_records(self, mock_get_service):
-        """件数は read_master_records が読むレコード数と一致する（判定規則の共有）。"""
+    def test_count_matches_read_master_records(self):
+        """件数は read_master_records が読むレコード数と一致する（判定規則の共有）。
+
+        範囲を API と同じく読む ``_fake_sheets`` で、' や ! を含むタブ名でも確かめる
+        （事前チェックが数えたタブを、次の読み取りが引用符なしの範囲で読むと 400）。
+        """
+        header = ["管理番号", "医院名", "参加者名", "申し込み会場", "メールアドレス", "所属チーム"]
         rows = [
             ["101-01", "三浦歯科医院", "白川 蓮", "東京", "ren@example.com"],
             ["", "", "", "", ""],          # 空行
@@ -2276,25 +2523,22 @@ class TestListMasterSheetTabs(unittest.TestCase):
             [" ", "\u3000", "", "", ""],  # 空白だけ
             [],
         ]
-        tab = "参加者マスター(新人育成塾)"
-        service = self._service(
-            [tab], [{"values": [r[:2] for r in rows]}],
-        )
-        service.spreadsheets.return_value.values.return_value.get.return_value\
-            .execute.return_value = {
-                "values": [
-                    ["管理番号", "医院名", "参加者名", "申し込み会場", "メールアドレス", "所属チーム"],
-                    *[list(r) for r in rows],
-                ]
-            }
-        mock_get_service.return_value = service
-
-        counts = sheets_client.list_master_sheet_tabs("ssid")
-        records = sheets_client.read_master_records(
-            spreadsheet_id="ssid", sheet_name=tab, create_if_missing=False,
-        )
-        self.assertEqual(counts[tab], len(records))
-        self.assertEqual(len(records), 3)
+        for tab in (
+            "参加者マスター(新人育成塾)",
+            "参加者マスター(O'Brien塾)",
+            "参加者マスター(経営塾!2026)",
+        ):
+            with self.subTest(tab=tab):
+                sheets_client.reset_service_cache()
+                sheets_client.reset_master_records_cache()
+                service = _fake_sheets({tab: [header, *[list(r) for r in rows]]})
+                with patch.object(sheets_client, "get_sheets_service", return_value=service):
+                    counts = sheets_client.list_master_sheet_tabs("ssid")
+                    records = sheets_client.read_master_records(
+                        spreadsheet_id="ssid", sheet_name=tab, create_if_missing=False,
+                    )
+                self.assertEqual(counts[tab], len(records))
+                self.assertEqual(len(records), 3)
 
 
 class TestReadMasterRecordsWithoutCreate(unittest.TestCase):
@@ -2341,6 +2585,81 @@ class TestReadMasterRecordsWithoutCreate(unittest.TestCase):
         values.update.assert_not_called()
         # values.get はデータ範囲の 1 回だけ（ヘッダー確認の読み取りもしない）
         self.assertEqual(values.get.call_count, 1)
+
+
+class TestRangesQuoteTheTabName(unittest.TestCase):
+    """範囲はすべてタブ名を単一引用符で囲む（``_range``）。出力一覧のタブ名は入力
+    フォルダ名そのもの（運用者が自由に付ける）なので ' や ! を含み得る。範囲を API と
+    同じく読む ``_fake_sheets`` では、囲まない範囲は HTTP 400（以前は事前チェックの
+    ``list_master_sheet_tabs`` だけが囲んでいて、最初の書き込みの後の読み取りで止まった）。
+    """
+
+    @patch.object(sheets_client, "_throttle_sheets_write")
+    def test_write_then_read_back_on_tab_names_with_quote_and_bang(self, _throttle):
+        for name in ("経営塾'26", "経営塾!春", "O'Brien塾!2026"):
+            with self.subTest(name=name):
+                sheets_client._reset_ensured_sheets_cache()
+                sheets_client.reset_service_cache()
+                tabs: dict[str, list[list[str]]] = {}
+                clinic_tab, team_tab = f"{name}_医院", f"{name}_チーム"
+                with patch.object(
+                    sheets_client, "get_sheets_service", return_value=_fake_sheets(tabs),
+                ):
+                    sheets_client.append_output_record(
+                        management_number="256-16-0", clinic_name="三浦歯科医院",
+                        person_name="白川 蓮", sample_name="接遇改善", drive_url="url",
+                        spreadsheet_id="sid", sheet_name=name,
+                        source_file_name="256-16-0【B3】実践事例_接遇改善.pdf",
+                    )
+                    sheets_client.append_clinic_folder_record(
+                        "256", "三浦歯科医院", "url", spreadsheet_id="sid",
+                        sheet_name=clinic_tab,
+                    )
+                    sheets_client.append_team_folder_record(
+                        "A班", "url", spreadsheet_id="sid", sheet_name=team_tab,
+                    )
+                    sheets_client.append_completion_marker(
+                        spreadsheet_id="sid", sheet_name=name, summary="成功 1件",
+                    )
+                    # 再実行の冒頭と同じ読み取りで、書いた行が読める
+                    self.assertEqual(
+                        sheets_client.get_processed_management_numbers(
+                            spreadsheet_id="sid", sheet_name=name,
+                        ),
+                        {"256-16-0", "完了"},
+                    )
+                    self.assertEqual(
+                        sheets_client.get_legacy_management_numbers(
+                            spreadsheet_id="sid", sheet_name=name,
+                        ),
+                        set(),
+                    )
+                    self.assertEqual(
+                        sheets_client.get_recorded_main_destinations(
+                            spreadsheet_id="sid", sheet_name=name,
+                        ).exact,
+                        {"256-16-0": ("三浦歯科医院", "白川 蓮")},
+                    )
+                    self.assertEqual(
+                        sheets_client.get_recorded_attachment_names(
+                            spreadsheet_id="sid", sheet_name=name,
+                        ),
+                        set(),
+                    )
+                    self.assertEqual(
+                        sheets_client.get_recorded_clinic_numbers(
+                            spreadsheet_id="sid", sheet_name=clinic_tab,
+                        ),
+                        {"256"},
+                    )
+                    self.assertEqual(
+                        sheets_client.get_recorded_team_names(
+                            spreadsheet_id="sid", sheet_name=team_tab,
+                        ),
+                        {"A班"},
+                    )
+                self.assertEqual(tabs[name][0], list(sheets_client._OUTPUT_HEADER))
+                self.assertEqual(len(tabs[name]), 3)  # ヘッダー + 記録 + 完了
 
 
 class TestBatchStateRecords(unittest.TestCase):
@@ -2552,7 +2871,42 @@ class TestGetLegacyManagementNumbers(unittest.TestCase):
 
         self.assertEqual(result, {"256-04-0", "256-04-1", "256-05-0", "256-06-0"})
         get_call = service.spreadsheets.return_value.values.return_value.get.call_args
-        self.assertEqual(get_call.kwargs["range"], "出力一覧!A2:G")
+        self.assertEqual(get_call.kwargs["range"], "'出力一覧'!A2:G")
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_ignores_attachment_team_and_marker_rows(self, mock_get_service):
+        """添付資料・チーム配布の行と、A 列が管理番号でない行（完了マーカー・メモ）は
+        数えない（``get_recorded_main_destinations`` と同じ除外）。
+
+        修正前の添付資料の行の A 列は添付資料自身の番号（``256-04-1【添付資料】…`` なら
+        ``256-04-1``）。数えると、旧ルールで同じ ``256-04-1`` になる未処理のメイン
+        （``256-04-12【B3】読書…`` / ``256-04-11-0【B3】チーム実践…``）が処理済みと
+        判定され、永久にスキップされる。
+        """
+        mock_get_service.return_value = _output_rows_service([
+            # 修正前の添付資料の行（G 列なし）: メイン 256-04-0 の添付資料
+            ["256-04-1", "A歯科", "甲", "【添付資料】256-04-1【添付資料】補足資料.pdf",
+             "url", "2026-11-01"],
+            # 修正前のチーム配布の行（G 列なし）
+            ["256-05-1", "B歯科", "乙", "【チーム配布】チーム実践", "url", "2026-11-01"],
+            # 完了マーカー（中止のときも A 列は「完了」）と運用者のメモ
+            ["完了", "2026-11-01 10:00:00", "成功 3件 / エラー 0件", "", "", ""],
+            ["完了", "2026-11-02 10:00:00", "中止（参加者マスタータブ未準備）", "", "", ""],
+            ["11/1 分は再処理済み"],
+            # 修正前のメインの行は従来どおり数える
+            ["256-04-0", "A歯科", "甲", "読書感想", "url", "2026-11-01"],
+        ])
+
+        result = sheets_client.get_legacy_management_numbers(
+            spreadsheet_id="sid", sheet_name="出力一覧",
+        )
+
+        self.assertEqual(result, {"256-04-0"})
+        for unprocessed in (
+            "256-04-12【B3】読書_感想.pdf", "256-04-11-0【B3】チーム実践_接遇.pdf",
+        ):
+            with self.subTest(unprocessed=unprocessed):
+                self.assertNotIn(extract_legacy_management_number(unprocessed), result)
 
     @patch("src.sheets_client.get_sheets_service")
     def test_empty_when_sheet_missing(self, mock_get_service):
@@ -2611,7 +2965,7 @@ class TestGetRecordedMainDestinations(unittest.TestCase):
             legacy={},
         ))
         get_call = service.spreadsheets.return_value.values.return_value.get.call_args
-        self.assertEqual(get_call.kwargs["range"], "出力一覧!A2:G")
+        self.assertEqual(get_call.kwargs["range"], "'出力一覧'!A2:G")
 
     @patch("src.sheets_client.get_sheets_service")
     def test_splits_exact_and_pre_fix_rows(self, mock_get_service):

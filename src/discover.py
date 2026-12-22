@@ -221,8 +221,13 @@ def list_input_subfolders(
     return all_folders
 
 
-# 前後に付いていたら取り除く引用符（コピー＆ペーストで紛れ込みやすいもの）。
+# 入力を囲んでいたら取り除く引用符（コピー＆ペーストで紛れ込みやすいもの）。
+# 外すのは前後で組になっているときだけ: 「」『』 と、" “ ” どうし・' ‘ ’ どうし
+# （IME やコピー元で向きが揃わないことがあるため、同じ種類なら向きは問わない）。
 _QUOTE_CHARS = "\"'「」『』“”‘’"
+_BRACKET_PAIRS = {"「": "」", "『": "』"}
+_DOUBLE_QUOTES = "\"“”"
+_SINGLE_QUOTES = "'‘’"
 
 # エラーメッセージで DRIVE_INPUT_ROOT を指す呼び方（README の用語に合わせる）。
 _INPUT_ROOT_LABEL = "入力用の親フォルダ（DRIVE_INPUT_ROOT）"
@@ -232,6 +237,10 @@ _URL_LIKE_RE = re.compile(
     r"^(?:[a-z][a-z0-9+.\-]*://|www\.|[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.[a-z]{2,}/)",
     re.IGNORECASE,
 )
+# 入力の途中にある URL（``<https://…>`` / ``URL: https://…`` のような貼り付け）。
+_URL_IN_TEXT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+# Drive のフォルダ ID らしい並び（英数字・_・- が 20 文字以上）。
+_ID_LIKE_RE = re.compile(r"[A-Za-z0-9_\-]{20,}")
 _DRIVE_FOLDER_PATH_RE = re.compile(r"/folders/([A-Za-z0-9_\-]+)")
 
 _MASTER_TAB_PREFIX = "参加者マスター("
@@ -239,15 +248,28 @@ _MASTER_TAB_SUFFIX = ")"
 _MASTER_HEADER_TEXT = "管理番号 / 医院名 / 参加者名 / 申し込み会場 / メールアドレス / 所属チーム"
 
 
+def _is_enclosing_pair(first: str, last: str) -> bool:
+    """``first`` と ``last`` が、入力を囲む引用符の組か。"""
+    return (
+        _BRACKET_PAIRS.get(first) == last
+        or (first in _DOUBLE_QUOTES and last in _DOUBLE_QUOTES)
+        or (first in _SINGLE_QUOTES and last in _SINGLE_QUOTES)
+    )
+
+
 def clean_cli_text(value: str) -> str:
-    """ワークフロー入力の文字列を整える（NFKC → 前後の空白・引用符を除去）。
+    """ワークフロー入力の文字列を整える（NFKC → 前後の空白・囲みの引用符を除去）。
 
     コピー＆ペーストで紛れ込みやすい前後の空白・改行と、``"名前"`` /
-    ``「名前」`` のような囲みの引用符を取り除く（重なっていても繰り返し除去）。
+    ``「名前」`` のような囲みの引用符の組を取り除く（重なっていても繰り返し除去）。
+    外すのは前後で組になっている引用符だけで、``経営塾「実践編」`` のように名前の
+    端にある括弧は残す。空白と引用符だけの入力は空文字にする。
     """
     text = unicodedata.normalize("NFKC", value).strip()
-    while text and (text[0] in _QUOTE_CHARS or text[-1] in _QUOTE_CHARS):
-        text = text.strip(_QUOTE_CHARS).strip()
+    while len(text) >= 2 and _is_enclosing_pair(text[0], text[-1]):
+        text = text[1:-1].strip()
+    if all(char in _QUOTE_CHARS or char.isspace() for char in text):
+        return ""
     return text
 
 
@@ -272,8 +294,8 @@ def resolve_context(
         ``sheets_client`` が冪等に行う。ここでは名前だけ決める）。
 
     Args:
-        target_folder: ユーザー指定のフォルダ名（表記揺れ・前後の空白や引用符、
-            直下フォルダの Drive URL を許容）
+        target_folder: ユーザー指定のフォルダ名（表記揺れ・前後の空白や囲みの
+            引用符、直下フォルダの Drive URL を許容）
         input_root_id: 入力 ROOT の Drive ID
         output_root_id: 出力 ROOT の Drive ID
         spreadsheet_id: 出力先スプレッドシートの ID（タブ名は actual_name と同じ）
@@ -305,11 +327,14 @@ def resolve_context(
 
     # 1. INPUT_ROOT 配下のサブフォルダから対象を特定（読み取りのみ）
     folders = list_input_subfolders(input_root_id, service_drive)
-    matched = _match_target_folder(target, folders)
+    matched = _match_target_folder(target_folder, folders)
     actual_name = matched["name"]  # Drive 上の元表記を採用（表示優先）
     input_folder_id = matched["id"]
 
-    if normalize_name_for_match(actual_name) != normalize_name_for_match(target):
+    matched_by_name = normalize_name_for_match(actual_name) in {
+        normalize_name_for_match(target_folder), normalize_name_for_match(target),
+    }
+    if not matched_by_name:
         logger.info(f"Drive: target_folder の URL からフォルダを特定 (実体='{actual_name}')")
     elif actual_name != target_folder:
         logger.info(
@@ -378,32 +403,54 @@ def _parse_url_target(text: str) -> tuple[str, str]:
     return host, urllib.parse.parse_qs(parts.query).get("id", [""])[0]
 
 
+def _url_in(text: str) -> str:
+    """入力のうち URL の部分（全体が URL らしければ全体、途中に ``https://…`` が
+    あればその部分。無ければ空文字）。"""
+    if _URL_LIKE_RE.match(text):
+        return text
+    found = _URL_IN_TEXT_RE.search(text)
+    return found.group(0) if found else ""
+
+
+def _mask_for_message(text: str) -> str:
+    """入力をメッセージに示す前に、URL を（URL）、Drive の ID らしい並びを（ID）に
+    置き換える（メッセージは実行画面の Summary に残るため）。"""
+    return _ID_LIKE_RE.sub("（ID）", _URL_IN_TEXT_RE.sub("（URL）", text))
+
+
 def _match_target_folder(
-    target: str,
+    target_folder: str,
     folders: list[dict[str, str]],
 ) -> dict[str, str]:
-    """整形済みの ``target`` に対応する INPUT_ROOT 直下のフォルダを返す。
+    """ワークフロー入力 ``target_folder`` に対応する INPUT_ROOT 直下のフォルダを返す。
 
     1. フォルダ名の一致（``normalize_name_for_match``: 全角/半角・空白を無視）。
-       実在するフォルダ名が常に最優先（URL 判定より先）。
-    2. URL らしい入力: 直下フォルダの Drive URL（``/folders/<id>`` /
-       ``?id=<id>``）ならそのフォルダ（追加の API 呼び出しなし）。それ以外の
-       URL は停止。URL 全体はメッセージに出さない（Drive の URL には親フォルダの
-       ID が含まれ得るため、ホスト名だけ示す）。
+       まず入力のままで照合し、外れたときだけ囲みの引用符を外した名前
+       （``clean_cli_text``）で照合し直す（``経営塾「実践編」`` のように名前の端に
+       括弧があるフォルダも、そのままの名前で選べる）。実在するフォルダ名が常に
+       最優先（URL 判定より先）。
+    2. URL を含む入力（全体が URL らしい / 途中に ``https://…`` がある）: 直下
+       フォルダの Drive URL（``/folders/<id>`` / ``?id=<id>``）ならそのフォルダ
+       （追加の API 呼び出しなし）。それ以外の URL は停止。URL 全体はメッセージに
+       出さない（Drive の URL には親フォルダの ID が含まれ得るため、ホスト名だけ示す）。
     3. 見つからない: 似た名前（もしかして）と全フォルダ名を示して停止。似た
-       名前を自動で選ぶことはしない（別セミナーの取り違え防止）。
+       名前を自動で選ぶことはしない（別セミナーの取り違え防止）。入力を示すときも
+       URL・ID らしい並びは伏せる（``_mask_for_message``）。
 
     Raises:
         OperatorInputError: 対応するフォルダが無い。
     """
-    target_key = normalize_name_for_match(target)
-    for folder in folders:
-        if normalize_name_for_match(folder["name"]) == target_key:
-            return folder
+    target = clean_cli_text(target_folder)
+    for candidate in (target_folder, target):
+        candidate_key = normalize_name_for_match(candidate)
+        for folder in folders:
+            if normalize_name_for_match(folder["name"]) == candidate_key:
+                return folder
 
     names = sorted(f["name"] for f in folders)
-    if _URL_LIKE_RE.match(target):
-        host, folder_id = _parse_url_target(target)
+    url = _url_in(target)
+    if url:
+        host, folder_id = _parse_url_target(url)
         if folder_id:
             for folder in folders:
                 if folder["id"] == folder_id:
@@ -421,8 +468,8 @@ def _match_target_folder(
         )
 
     lines = [
-        f"target_folder「{target}」という名前のフォルダが、{_INPUT_ROOT_LABEL}の"
-        f"直下に見つかりません。"
+        f"target_folder「{_mask_for_message(target)}」という名前のフォルダが、"
+        f"{_INPUT_ROOT_LABEL}の直下に見つかりません。"
     ]
     suggestions = suggest_similar_names(target, names)
     if suggestions:
@@ -451,18 +498,23 @@ def _seminar_key(tab: str) -> str:
     )
 
 
-def _matching_master_tabs(folder_name: str, tab_names: list[str]) -> list[str]:
+def _matching_master_tabs(folder_name: str, tab_counts: dict[str, int]) -> list[str]:
     """セミナー名がフォルダ名に含まれるタブを、採用の優先順に返す。
 
     優先順は ( ) 内の長い順（より具体的なセミナー名を優先）、同じ長さなら
     文字列順で後のもの（決定論的。再走しても同じ結果）。正規化後に同じ
-    セミナー名になるタブ（同一セミナーの表記揺れ）は後勝ち。
+    セミナー名になるタブ（同一セミナーの表記揺れ）は 1 つにまとめ、参加者の
+    件数が最も多いタブを採る（空の表記揺れのタブが、参加者の入ったタブを
+    隠さないように）。件数が同じ（すべて空など）なら後のタブ。
     """
     normalized_folder = normalize_name_for_match(folder_name)
     seminar_to_tab: dict[str, str] = {}
-    for tab in tab_names:
+    for tab, count in tab_counts.items():
         seminar = _seminar_key(tab)
-        if seminar:
+        if seminar and (
+            seminar not in seminar_to_tab
+            or count >= tab_counts[seminar_to_tab[seminar]]
+        ):
             seminar_to_tab[seminar] = tab
     matched = [s for s in seminar_to_tab if s in normalized_folder]
     matched.sort(key=lambda s: (len(s), s), reverse=True)
@@ -501,8 +553,10 @@ def resolve_master_sheet_name(
           返すタブ名は元の表記。
         - 複数マッチした場合は **最長一致** を採用（より具体的なセミナー名を優先）。
         - 長さが同じなら文字列順で最後のもの（決定論的）。
+        - 正規化後に同じセミナー名になるタブ（全角/半角などの表記揺れ）が複数
+          あれば、参加者の件数が最も多いタブ（すべて空なら後のタブで停止）。
     """
-    matches = _matching_master_tabs(target_folder_name, list(tab_counts))
+    matches = _matching_master_tabs(target_folder_name, tab_counts)
     if matches and tab_counts[matches[0]] > 0:
         return matches[0]
     raise MasterSheetEmptyError(
@@ -523,7 +577,12 @@ def _format_master_error(
     """
     folder_key = normalize_name_for_match(folder_name)
     empty_match = matches[0] if matches else ""
-    next_match = matches[1] if len(matches) > 1 else ""
+    # 空の一致タブを削除したら次に使われるタブ。削除後のタブで選び直す（同じ
+    # セミナー名の表記揺れのタブも含めて、「削除すると…」の案内を常に正しくする）。
+    next_match = ""
+    if empty_match:
+        remaining = {t: n for t, n in tab_counts.items() if t != empty_match}
+        next_match = next(iter(_matching_master_tabs(folder_name, remaining)), "")
 
     def similarity(tab: str) -> float:
         return difflib.SequenceMatcher(None, folder_key, _seminar_key(tab)).ratio()
@@ -533,6 +592,11 @@ def _format_master_error(
         return bool(seminar) and (
             similarity(tab) >= 0.6 or seminar in folder_key or folder_key in seminar
         )
+
+    def is_reversed(tab: str) -> bool:
+        """フォルダ名が ( ) 内に含まれるが、( ) 内のほうが長い（向きが逆）。"""
+        seminar = _seminar_key(tab)
+        return bool(folder_key) and folder_key in seminar and seminar != folder_key
 
     ordered = sorted(tab_counts, key=lambda t: (-similarity(t), t))
 
@@ -579,11 +643,7 @@ def _format_master_error(
             "名前のタブ）が 1 つもありません。"
         )
 
-    reversed_match = next(
-        (t for t in ordered if folder_key and folder_key in _seminar_key(t)
-         and t not in matches),
-        "",
-    )
+    reversed_match = next((t for t in ordered if is_reversed(t)), "")
     if reversed_match:
         lines += [
             "",
