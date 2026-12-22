@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import logging.handlers
 import re
@@ -23,8 +24,15 @@ def setup_logging() -> logging.Logger:
 
     既に初期化済みなら再設定せずに既存ロガーを返す（多重ハンドラ防止）。
     ファイル出力は ``RotatingFileHandler`` で 100MB × 5 世代に制限する。
+
+    pdfplumber が使う pdfminer の WARNING（``Could not get FontBBox …`` 等、
+    PDF のフォント情報の不備で出るが抽出結果には影響しない）は出さない。
+    本番では 1 実行で約 9,000 行とログの半分を占め、運用者が見るべき警告を
+    埋もれさせていた（P-043）。pdfminer の ERROR 以上はそのまま出る。
     """
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
     logger = logging.getLogger("jissen_comment")
     logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
@@ -125,39 +133,48 @@ def sanitize_filename(
 
 
 # PDF のファイル名先頭に埋め込まれた管理番号のパターン。
-# ``<3〜5桁>-<2桁>[-<1桁>]``（先頭セグメント = 医院番号は 3〜5 桁可変、
-# 2 番目のセグメントは 2 桁固定、3 番目のセグメント ``-<1桁>`` は任意）。
-# 先頭セグメントの ``(...)`` は ``extract_clinic_number`` が医院番号として再利用する。
-#
-# 3 番目のセグメントを任意にしている理由:
-#   - 実践事例 PDF は提出単位の ``NNN-NN-N``（3 セグメント）。
-#   - CDC の医院見学レポートは ``NNN-NN``（2 セグメント、3 番目が無い）。
-# ``(?:-\d)?`` は貪欲（既定）なので、``001-01-0`` のように 3 番目がある場合は
-# 従来どおり ``-0`` まで取り込む（2 セグメントだけを取って ``001-01`` で
-# 止まることはない）。3 番目が無い ``001-01医院見学.pdf`` は ``001-01`` を返す。
-_MANAGEMENT_NUMBER_PATTERN = re.compile(r"^(\d{3,5})-\d{2}(?:-\d)?")
+# ``<3〜5桁>-<2桁>`` に、ハイフン + 数字のセグメントが 0 個以上続く。本番の実形:
+#   - 実践事例 ``256-16-0【B3】実践事例_…``（3 セグメント、末尾 0）
+#   - 宿題 ``256-04-03【B3】読書_…``（3 番目が 2 桁）
+#   - チーム実践 ``256-04-11-0【B3】チーム実践_…``（4 セグメント）
+#   - 添付資料 ``256-16-1【添付資料】…`` / ``256-04-11-1【添付資料】…``（メイン X-0 に対する X-1, X-2…）
+#   - CDC 医院見学レポート ``001-01医院見学…``（2 セグメント）
+#   - 5 桁医院番号 ``39242-01-0…``
+# どのセグメントも **数字の途中で止めない**（末尾の ``(?!\d)``）。数字の途中で
+# 切れる名前（例 ``001-012…``）は先頭の一部を返さず空文字列（= 管理番号なし
+# スキップで目に見える）にする。先頭セグメントの ``(...)`` は
+# ``extract_clinic_number`` が医院番号として再利用する。
+_MANAGEMENT_NUMBER_PATTERN = re.compile(r"^(\d{3,5})-\d{2}(?:-\d+)*(?!\d)")
+
+# 修正前（3 番目のセグメントを 1 桁しか読まない）の旧ルール。``256-04-03`` を
+# ``256-04-0`` に、``256-04-11-0`` を ``256-04-1`` に切り詰めていた。
+# 修正前に出力一覧シートへ書かれた行（A 列が切り詰め値）を解釈する用途**だけ**に使う。
+# 新しく書く管理番号には絶対に使わないこと。
+_LEGACY_MANAGEMENT_NUMBER_PATTERN = re.compile(r"^(\d{3,5})-\d{2}(?:-\d)?")
 
 
 def extract_management_number(filename: str) -> str:
-    """PDFファイル名の先頭から管理番号を抽出する。
+    """PDFファイル名の先頭から管理番号（先頭のコード全体）を抽出する。
 
-    ファイル名の先頭に埋め込まれた管理番号を抽出する。2 つの形式に対応する:
+    管理番号は ``<医院番号 3〜5桁>-<2桁>`` に ``-<数字>`` のセグメントが 0 個以上
+    続くコード全体。例:
 
-    - 実践事例 PDF: ``NNN-NN-N``（3 セグメント。先頭 3〜5 桁 - 数字2 - 数字1）
-      例: ``001-01-0実践事例.pdf`` → ``001-01-0``、``00123-45-6.pdf`` → ``00123-45-6``。
-    - CDC 医院見学レポート: ``NNN-NN``（2 セグメント。3 番目のセグメントが無い）
-      例: ``001-01医院見学レポート.pdf`` → ``001-01``。
+    - ``256-16-0【B3】実践事例_….pdf`` → ``256-16-0``
+    - ``256-04-03【B3】読書_….pdf`` → ``256-04-03``（2 桁のセグメントも全部読む）
+    - ``256-04-11-0【B3】チーム実践_….pdf`` → ``256-04-11-0``
+    - ``256-16-1【添付資料】….pdf`` → ``256-16-1``（添付資料は自分自身のコード）
+    - ``001-01医院見学レポート.pdf`` → ``001-01``（CDC 医院見学レポート）
+    - ``39242-01-0….pdf`` → ``39242-01-0``（5 桁医院番号）
 
-    3 番目のセグメントは任意。ある場合は必ず取り込む（``001-01-0`` を
-    ``001-01`` で止めない）ため、既存の 3 セグメント抽出は不変。
+    数字の途中で止まる一部だけを返すことはない。``001-012….pdf`` のように
+    形が崩れた名前は空文字列を返す（呼び出し側で空文字列を検知して
+    warning ログを出し、管理番号なしとしてスキップすること）。
 
     Args:
         filename: PDF のファイル名
 
     Returns:
-        抽出した管理番号（2 セグメントなら 6〜8 文字、3 セグメントなら 7〜9 文字）。
-        先頭がパターンに合致しない場合は空文字列。
-        （呼び出し側で空文字列を検知して warning ログを出すこと）
+        抽出した管理番号。先頭がパターンに合致しない場合は空文字列。
     """
     if not isinstance(filename, str):
         filename = str(filename)
@@ -165,13 +182,53 @@ def extract_management_number(filename: str) -> str:
     return match.group(0) if match else ""
 
 
+def extract_legacy_management_number(filename: str) -> str:
+    """修正前の旧ルールで管理番号を抽出する（旧形式の出力一覧の行の解釈専用）。
+
+    旧ルールは 3 番目のセグメントを 1 桁しか読まないため、``256-04-03…`` →
+    ``256-04-0``、``256-04-11-0…`` → ``256-04-1`` のように切り詰める。修正前に
+    出力一覧シートへ記録された A 列の値は、この関数の戻り値と一致する。
+    新しく記録・比較する管理番号には ``extract_management_number`` を使うこと。
+
+    Args:
+        filename: PDF のファイル名
+
+    Returns:
+        旧ルールでの管理番号。先頭がパターンに合致しない場合は空文字列。
+    """
+    if not isinstance(filename, str):
+        filename = str(filename)
+    match = _LEGACY_MANAGEMENT_NUMBER_PATTERN.match(filename)
+    return match.group(0) if match else ""
+
+
+def main_number_for_attachment(code: str) -> str:
+    """添付資料の管理番号から、対応するメイン実践事例の管理番号を求める。
+
+    添付資料は ``X-1``, ``X-2``… と名付けられ、メインは ``X-0``。セグメントが
+    3 個以上で末尾が 1 桁なら末尾を ``0`` に置き換える:
+    ``256-16-2`` → ``256-16-0``、``256-04-11-1`` → ``256-04-11-0``、
+    ``39242-01-1`` → ``39242-01-0``。それ以外（``001-01-0`` / 2 セグメント
+    ``001-01`` / 末尾が 2 桁の ``256-04-11``）はそのまま返す。
+
+    Args:
+        code: ``extract_management_number`` で得た添付資料の管理番号
+
+    Returns:
+        メイン実践事例の管理番号
+    """
+    segments = code.split("-")
+    if len(segments) >= 3 and len(segments[-1]) == 1:
+        return "-".join(segments[:-1] + ["0"])
+    return code
+
+
 def extract_clinic_number(filename: str) -> str:
     """PDFファイル名先頭の管理番号から医院番号（最初のハイフンより前）を抽出する。
 
-    管理番号 ``NNN-NN-N``（実践事例）/ ``NNN-NN``（CDC 医院見学レポート）の
-    先頭セグメント（3〜5桁）が医院番号。
-    例: ``001-01-0実践事例.pdf`` → ``001``、``00123-45-6.pdf`` → ``00123``、
-    ``001-01医院見学レポート.pdf`` → ``001``。
+    管理番号（``extract_management_number`` 参照）の先頭セグメント（3〜5桁）が医院番号。
+    例: ``256-16-0【B3】実践事例_….pdf`` → ``256``、``256-04-11-0….pdf`` → ``256``、
+    ``39242-01-0….pdf`` → ``39242``、``001-01医院見学レポート.pdf`` → ``001``。
     管理番号がファイル名先頭から抽出できない場合は空文字列を返す。
 
     Args:
@@ -230,12 +287,21 @@ def is_team_filename(filename: str) -> bool:
     Args:
         filename: PDF のファイル名
 
+    マーカーの照合は ``normalize_name_for_match`` 後の文字列で行う（全角/半角・
+    空白の違いを無視。例: ``チームMTG _…`` / ``チームＭＴＧ＿…`` もチーム事例）。
+
     Returns:
         ファイル名にチーム事例マーカーを含むなら True。
     """
     if not isinstance(filename, str):
         filename = str(filename)
-    return any(marker in filename for marker in _TEAM_FILE_MARKERS)
+    # 全角/半角・空白の揺れを吸収して照合する（本番に ``チームMTG _…``
+    # のように「_」の前へ空白が入ったファイル名があり、完全一致では
+    # チーム事例と認識されず全員配布が漏れていた）。
+    key = normalize_name_for_match(filename)
+    return any(
+        normalize_name_for_match(marker) in key for marker in _TEAM_FILE_MARKERS
+    )
 
 
 def normalize_name_for_match(name: str) -> str:
@@ -259,6 +325,33 @@ def normalize_name_for_match(name: str) -> str:
         name = str(name)
     nfkc = unicodedata.normalize("NFKC", name)
     return re.sub(r"\s+", "", nfkc)
+
+
+def suggest_similar_names(
+    query: str,
+    candidates: list[str],
+    limit: int = 3,
+) -> list[str]:
+    """``query`` に似た名前を ``candidates`` から最大 ``limit`` 件選ぶ（表示専用）。
+
+    ``normalize_name_for_match`` 後の文字列で比較し、類似度（difflib の ratio）が
+    0.6 以上、またはどちらかがもう一方を含むものを類似度の高い順に返す。
+    同率は ``candidates`` の順序を保つ。エラーメッセージの「もしかして」表示に
+    使うだけで、自動選択には使わない（取り違えで別セミナーを処理しないため）。
+    """
+    key = normalize_name_for_match(query)
+    if not key:
+        return []
+    scored: list[tuple[float, str]] = []
+    for name in candidates:
+        candidate_key = normalize_name_for_match(name)
+        if not candidate_key:
+            continue
+        ratio = difflib.SequenceMatcher(None, key, candidate_key).ratio()
+        if ratio >= 0.6 or key in candidate_key or candidate_key in key:
+            scored.append((ratio, name))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [name for _, name in scored[:limit]]
 
 
 # フォントダウンロードのリトライ設定（CI / 本番の一時的ネットワーク障害対策）。

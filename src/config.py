@@ -98,12 +98,15 @@ GOOGLE_SCOPES = [
 # env で 4 を指定する。8 以下推奨（Drive の per-user クエリ quota への配慮）。
 STEP1_DOWNLOAD_WORKERS = _get_int("STEP1_DOWNLOAD_WORKERS", 1)
 
-# Google API の一過性エラー（503/429/5xx）に対する自動リトライ回数。
+# Drive / Gmail API の一過性エラー（503/429/5xx）に対する自動リトライ回数。
 # googleapiclient の ``HttpRequest.execute(num_retries=N)`` /
 # ``MediaIoBaseDownload.next_chunk(num_retries=N)`` に渡すと、5xx
 # （500/502/503/504）と 429/rate-limit エラーを指数バックオフ + ジッターで
 # 自動再試行する。指数バックオフは googleapiclient が担うため、こちらは
 # 回数のみ指定する。401/403/404 のような恒久エラーはリトライ対象外。
+# Sheets API には使わない: Sheets の再試行は ``sheets_client._execute`` だけが
+# 持ち、回数ではなく時間の枠（書き込み 15 分 / 読み取り 2 分）で 409 ABORTED・
+# タイムアウトも含めて再試行する（約 12.5 分の Sheets 障害で記録漏れが出た #125）。
 GOOGLE_API_NUM_RETRIES = 5
 
 # ── 出力一覧シート設定 ──

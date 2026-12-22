@@ -28,6 +28,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
+from src.errors import OperatorError
 from src import drive_client, profile as profile_module
 from src.pdf_merger import make_output_filename
 from src.profile import ProfileConfig
@@ -1326,9 +1327,9 @@ class TestStep3PollingTimeoutBoundary(unittest.TestCase):
     @patch("src.batch_main.time.sleep")
     @patch("src.batch_main.comment_generator")
     def test_timeout_message_mentions_timeout(self, mock_gen, mock_sleep):
-        """TimeoutError のメッセージに「タイムアウト」が含まれる。
-
-        運用者が logs/ で grep して即特定できることを担保する。
+        """待機の打ち切りは運用者向けエラー（TimeoutError の一種）で、バッチ ID と
+        再実行で続きから回収できることを伝える。ログには「タイムアウト」が残る
+        （運用者が logs/ で grep して即特定できる）。
         """
         mock_gen.get_batch_status.return_value = {
             "id": "batch_abc",
@@ -1338,11 +1339,15 @@ class TestStep3PollingTimeoutBoundary(unittest.TestCase):
                 "errored": 0, "canceled": 0, "expired": 0,
             },
         }
-        with self.assertRaises(TimeoutError) as ctx:
+        with self.assertLogs("jissen_comment", level="ERROR") as log_ctx, \
+                self.assertRaises(TimeoutError) as ctx:
             _batch_main.step3_wait_and_get_results(
                 "batch_abc", poll_interval=1, max_wait=2,
             )
-        self.assertIn("タイムアウト", str(ctx.exception))
+        self.assertIsInstance(ctx.exception, OperatorError)
+        self.assertIn("batch_abc", str(ctx.exception))
+        self.assertIn("再実行", str(ctx.exception))
+        self.assertIn("タイムアウト", "\n".join(log_ctx.output))
 
 
 class TestSubmitBatchTransientExhausted(unittest.TestCase):

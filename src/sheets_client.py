@@ -5,19 +5,25 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import random
 import re
+import ssl
 import threading
 import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from googleapiclient.discovery import build
 
-from src.utils import mask_name, normalize_name_for_match
+# 例外クラスは直接 import する（P-024: モジュール属性経由で参照しない）。
+from google.auth.exceptions import TransportError
+from googleapiclient.errors import HttpError
+from httplib2 import HttpLib2Error
+
+from src.utils import extract_management_number, mask_name, normalize_name_for_match
 from src.config import (
-    GOOGLE_API_NUM_RETRIES,
     GOOGLE_CREDENTIALS_JSON,
     GOOGLE_SCOPES,
     MASTER_SHEET_NAME,
@@ -48,8 +54,9 @@ _SHEETS_WRITE_LOCK = threading.Lock()
 def _throttle_sheets_write() -> None:
     """Sheets write 直前に呼び、過去 60 秒の write 数が閾値超なら sleep する。
 
-    Quota 超過 (429) を能動的に防ぐ。GOOGLE_API_NUM_RETRIES のリトライは
-    一過性エラー対策であり、quota の自衛策ではないため別途必要（P-017 補強）。
+    Quota 超過 (429) を能動的に防ぐ。``_execute`` の再試行は一過性エラー対策で
+    あり、quota の自衛策ではないため別途必要（P-017 補強）。再試行も quota を
+    消費するため、``_execute`` が書き込みの **試行ごと** に呼ぶ。
     """
     with _SHEETS_WRITE_LOCK:
         now = time.monotonic()
@@ -68,6 +75,164 @@ def _throttle_sheets_write() -> None:
                 if _SHEETS_WRITE_TIMES:
                     _SHEETS_WRITE_TIMES.popleft()
         _SHEETS_WRITE_TIMES.append(time.monotonic())
+
+
+# ── Sheets API の再試行（P-017 / #125）──
+# Sheets へのリクエストはすべて ``_execute`` を通し、一過性エラーを「時間の枠」の
+# 中で再試行する（再試行はここだけが持つ。googleapiclient 内蔵の回数指定リトライは
+# 使わない = 再試行を二重にしない）。#125 では Sheets が約 12.5 分止まり、内蔵
+# リトライ（タイムアウト 60 秒 × 6 回 + 待ち 62 秒以内、409 ABORTED は再試行しない）
+# が先に尽きて、Drive へ保存済みの 2 件が出力一覧に記録されずエラーになった。
+# 書き込みは 15 分まで粘る（記録できないと Drive 保存済みの PDF がエラー扱いになる）。
+# 書き込みの直前にタブを準備する読み取り（``_ensure_sheet_with_header``）も同じ
+# 15 分（準備の読み取りだけ先に諦めると、書き込みを粘る意味がなくなる）。
+# 未回収バッチの確認（``get_open_batch_ids``）も同じ 15 分（見落とすと再投入 =
+# 二重課金になる）。それ以外の読み取りは実行開始時のスナップショット取得などで、
+# まだ何も書いていないため 2 分。
+_SHEETS_WRITE_RETRY_BUDGET_S = 900
+_SHEETS_READ_RETRY_BUDGET_S = 120
+
+# 一過性とみなす HTTP ステータス（これ以外は 5xx と、回数制限の 403 のみ）。
+# 409 は Sheets の ABORTED（同時更新の競合）、408 はリクエストタイムアウト、
+# 429 は quota 超過。
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 409, 429})
+
+# 再試行する 403 の理由（googleapiclient の内蔵リトライと同じ 2 つ）。
+_RATE_LIMIT_403_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded"})
+
+
+def _is_rate_limit_403(content: bytes) -> bool:
+    """HTTP 403 の本文が回数制限（``rateLimitExceeded`` / ``userRateLimitExceeded``）か。
+
+    googleapiclient 2.202.0 の内蔵リトライ（``http._should_retry_response``）と
+    同じ場所を読む（内蔵リトライをやめても再試行の対象を減らさないため）:
+
+    - 本文が JSON の object なら ``error`` の中の ``errors`` → ``status`` →
+      ``message`` のうち最初にあるキーの値。``errors`` はリストの先頭要素の
+      ``reason``（例 ``{"error": {"errors": [{"reason": "rateLimitExceeded"}]}}``）。
+      ``error.details`` は読まない（googleapiclient も読まない）。
+    - 本文が JSON の配列なら ``[0].error.errors.reason``。
+
+    JSON でない・形が違うなど読めない本文は False（恒久エラー扱い）。この関数は
+    ``_execute`` が例外を分類する途中で呼ぶため、どんな本文でも例外を出さない。
+    """
+    try:
+        data = json.loads(content.decode("utf-8"))
+        if isinstance(data, dict):
+            error = data["error"]
+            keyword = next(
+                (kw for kw in ("errors", "status", "message") if kw in error), None,
+            )
+            reason = error[keyword] if keyword else None
+            if isinstance(reason, list) and reason:
+                reason = reason[0]
+                if isinstance(reason, dict):
+                    reason = reason.get("reason")
+        else:
+            reason = data[0]["error"]["errors"]["reason"]
+    except Exception:  # 想定外の本文はすべて「読めない」= 恒久エラー扱い
+        return False
+    return isinstance(reason, str) and reason in _RATE_LIMIT_403_REASONS
+
+
+def is_transient_google_error(exc: BaseException) -> bool:
+    """待って再試行すれば成功し得る Google API の一過性エラーか。
+
+    True: HTTP 408 / 409 / 429 / 5xx、本文の理由が ``rateLimitExceeded`` /
+    ``userRateLimitExceeded`` の HTTP 403（``_is_rate_limit_403``。googleapiclient の
+    内蔵リトライと同じ判定）、タイムアウト（``TimeoutError`` = ``socket.timeout``。
+    #125 の「The read operation timed out」）、接続断（``ConnectionError``）、
+    ``ssl.SSLError``、httplib2 の通信エラー（DNS 解決失敗など）、google-auth の
+    ``TransportError``（トークン更新時の通信エラー）。
+
+    False: それ以外（400 / 401 / 404、回数制限以外の 403（権限なしなど）と本文を
+    読めない 403 などの恒久エラー、Google の認証切れ ``RefreshError``（ラン全体の
+    即停止、P-024）、コードのバグ）。
+    """
+    if isinstance(exc, HttpError):
+        status = exc.status_code
+        if status == 403:
+            return _is_rate_limit_403(exc.content)
+        return status in _TRANSIENT_HTTP_STATUSES or status >= 500
+    return isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            ssl.SSLError,
+            HttpLib2Error,
+            TransportError,
+        ),
+    )
+
+
+def _execute(
+    request: Any, *, write: bool = False, budget_s: float | None = None,
+) -> Any:
+    """Sheets API のリクエストを実行する（一過性エラーは時間の枠内で再試行）。
+
+    sheets_client の Sheets 呼び出しはすべてここを通す（再試行の唯一の持ち主）。
+    書き込み（``write=True``）は試行ごとに ``_throttle_sheets_write`` を呼ぶ
+    （P-023: 再試行も quota を消費する）。
+
+    一過性エラー（``is_transient_google_error``）なら、最初の試行からの経過時間が
+    枠（書き込み ``_SHEETS_WRITE_RETRY_BUDGET_S`` / 読み取り
+    ``_SHEETS_READ_RETRY_BUDGET_S``。``budget_s`` を渡すとその秒数）未満の間は
+    ``min(4 * 2**(k-1), 60)`` 秒 × 0.5〜1.0（k = 失敗回数）待って再試行し、枠を
+    過ぎたら最後の例外を送出する。``budget_s`` は書き込みの直前にタブを準備する
+    読み取りや未回収バッチの確認が書き込みと同じ枠を使うためのもので、throttle の
+    有無は ``write`` だけで決まる（読み取りは throttle しない）。恒久エラーは
+    再試行せず即送出する。待機と時計は ``time`` モジュール経由で参照する（テストで
+    差し替えて実際には待たない）。
+
+    受け入れたトレードオフ（書き込みの再試行による重複行）: サーバーが追記を
+    反映した後に応答が失われる（タイムアウト / 5xx）と、再試行で同じ行が 2 回
+    書かれることがある。重複した行は内容が同じ（出力一覧なら A 列の管理番号・
+    G 列の元ファイル名も同じ）なので、重複処理を防ぐ判定（処理済みの管理番号
+    など）には影響しない。行を失う（Drive 保存済みの PDF が出力一覧に記録され
+    ない）より重複のほうがよいため、許容する。タブの作成（addSheet）で同じことが
+    起きたときの「already exists」は ``_ensure_sheet_with_header`` が作成済み
+    として扱う。
+    """
+    if budget_s is not None:
+        budget = budget_s
+    else:
+        budget = _SHEETS_WRITE_RETRY_BUDGET_S if write else _SHEETS_READ_RETRY_BUDGET_S
+    started = time.monotonic()
+    failures = 0
+    while True:
+        if write:
+            _throttle_sheets_write()
+        try:
+            result = request.execute()
+        except Exception as exc:
+            if not is_transient_google_error(exc):
+                raise
+            failures += 1
+            elapsed = time.monotonic() - started
+            kind = (
+                f"HttpError {exc.status_code}" if isinstance(exc, HttpError)
+                else type(exc).__name__
+            )
+            if elapsed >= budget:
+                logger.warning(
+                    f"Sheets API 一過性エラーが {budget:.0f} 秒以内に解消しないため再試行を"
+                    f"打ち切り（{failures}回目, 経過 {elapsed:.0f}秒）: {kind}"
+                )
+                raise
+            wait = min(4 * 2 ** (failures - 1), 60) * random.uniform(0.5, 1.0)
+            logger.warning(
+                f"Sheets API 一過性エラー（{failures}回目, 経過 {elapsed:.0f}秒）: "
+                f"{kind} → {wait:.1f}秒後に再試行"
+            )
+            time.sleep(wait)
+            continue
+        if failures:
+            logger.info(
+                f"Sheets API 再試行で回復（{failures}回失敗の後に成功, "
+                f"経過 {time.monotonic() - started:.0f}秒）"
+            )
+        return result
 
 
 @dataclass
@@ -137,6 +302,22 @@ def reset_service_cache() -> None:
     _SERVICE_TLS = threading.local()
 
 
+def _a1(sheet_name: str) -> str:
+    """A1 記法の範囲指定用にタブ名を単一引用符で囲む（内部の ``'`` は ``''``）。"""
+    return "'" + sheet_name.replace("'", "''") + "'"
+
+
+def _range(sheet_name: str, cells: str) -> str:
+    """タブ名とセル範囲から A1 記法の範囲（``'タブ名'!A2:G``）を作る。
+
+    範囲はすべてここで作る。出力一覧のタブ名は入力フォルダ名そのもの（運用者が
+    自由に付ける）で ``'`` や ``!`` を含み得るため、タブ名は常に ``_a1`` で囲む
+    （囲まないと、事前チェックを通ったタブが最初の書き込みの後の読み取りで
+    HTTP 400 になる）。
+    """
+    return f"{_a1(sheet_name)}!{cells}"
+
+
 def read_records(
     spreadsheet_id: str | None = None,
     sheet_name: str = "Sheet1",
@@ -155,12 +336,12 @@ def read_records(
         raise ValueError("SPREADSHEET_IDが設定されていません")
 
     service = _cached_sheets_service()
-    range_name = f"{sheet_name}!A:D"
+    range_name = _range(sheet_name, "A:D")
 
-    result = service.spreadsheets().values().get(
+    result = _execute(service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
         range=range_name,
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ))
 
     rows = result.get("values", [])
     if not rows:
@@ -226,14 +407,14 @@ def update_status(
         raise ValueError("SPREADSHEET_IDが設定されていません")
 
     service = _cached_sheets_service()
-    range_name = f"{sheet_name}!D{row_number}"
+    range_name = _range(sheet_name, f"D{row_number}")
 
-    service.spreadsheets().values().update(
+    _execute(service.spreadsheets().values().update(
         spreadsheetId=spreadsheet_id,
         range=range_name,
         valueInputOption="RAW",
         body={"values": [[status]]},
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ), write=True)
 
     logger.info(f"Sheets: 行{row_number}のステータスを「{status}」に更新")
 
@@ -244,9 +425,15 @@ def _validate_email(email: str) -> bool:
     return bool(re.match(pattern, email))
 
 
-_OUTPUT_HEADER = ["管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時"]
+# G 列「元ファイル名」は記録した PDF のファイル名（来歴）。A 列の管理番号が
+# そのファイル名から再現できる行 = 修正後の行、再現できない行（G 列なし・空）
+# = 管理番号を切り詰めて記録していた修正前の行、と見分けるために使う
+# （``get_legacy_management_numbers``）。
+_OUTPUT_HEADER = [
+    "管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時", "元ファイル名",
+]
 
-# 医院フォルダURLシートのヘッダー（3列）。出力一覧シート（6列）とは別タブで、
+# 医院フォルダURLシートのヘッダー（3列）。出力一覧シート（7列）とは別タブで、
 # 医院ごとに 1 行、医院フォルダの Drive URL を記録する。
 _CLINIC_SHEET_HEADER = ["医院番号", "医院名", "医院フォルダURL"]
 
@@ -256,15 +443,25 @@ _CLINIC_SHEET_HEADER = ["医院番号", "医院名", "医院フォルダURL"]
 _TEAM_SHEET_HEADER = ["チーム名", "チームフォルダURL"]
 
 
+def _sheet_titles(service: Any, spreadsheet_id: str, budget_s: float) -> list[str]:
+    """スプレッドシートのタブ名の一覧（読み取りの再試行の枠は ``budget_s`` 秒）。"""
+    meta = _execute(service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id
+    ), budget_s=budget_s)
+    return [s["properties"]["title"] for s in meta.get("sheets", [])]
+
+
 def _ensure_sheet_with_header(
     service: Any,
     spreadsheet_id: str,
     sheet_name: str,
     header: list[str],
+    extend_header: bool = False,
+    read_budget_s: float | None = None,
 ) -> bool:
     """指定シートが無ければ作成し、ヘッダー行が空なら書き込む（汎用ヘルパー）。
 
-    出力一覧シート（6列）と医院フォルダURLシート（3列）と参加者マスター
+    出力一覧シート（7列）と医院フォルダURLシート（3列）と参加者マスター
     シート（5列）の 3 種類で使う。ヘッダーの列数は ``header`` の長さから動的に
     決める（A1 から N 列ぶん）。
 
@@ -273,11 +470,28 @@ def _ensure_sheet_with_header(
         spreadsheet_id: スプレッドシートID
         sheet_name: シート名（タブ名）
         header: ヘッダー行（列数はこのリスト長から決まる）
+        extend_header: True のとき、既存のヘッダー行が ``header`` から最後の
+            1 列を除いたもの（列追加前の旧ヘッダー）と **完全に一致** する場合に限り、
+            新しいヘッダー全体を書き込む。運用者が編集したヘッダーには触れない。
+        read_budget_s: タブ一覧・ヘッダー行の読み取りの再試行の枠（秒）。省略時は
+            書き込みと同じ枠（``_SHEETS_WRITE_RETRY_BUDGET_S``）: 出力一覧・医院・
+            チーム・``_バッチ管理`` への追記の直前に呼ぶため、準備の読み取りだけ
+            2 分で諦めて Drive 保存済みの PDF の記録を落とさない。実行開始時に読む
+            参加者マスター（``_ensure_master_sheet``）は通常の読み取りの枠を渡す
+            （まだ何も書いていないので早く諦めてよい）。読み取りは throttle しない。
 
     Returns:
         本呼び出しでタブを **新規作成** したなら True、既存タブを再利用したなら
         False。呼び出し側が「初回作成かどうか」で警告レベルを切り替えるために使う
         （参加者マスターのサイレント空読み事故対策、P-022）。
+
+    作成の応答が失われたとき:
+        タブの作成（addSheet）がサーバーで反映された後に応答が失われる
+        （タイムアウト / 5xx）と、``_execute`` の再試行は恒久エラーの HTTP 400
+        「already exists」になる。このときはタブ一覧を読み直し、タブがあれば作成
+        済みとして続ける（ヘッダーはいつもどおり確かめる）。新しいタブの最初の
+        記録（Drive 保存済みの PDF の行）を落とさないため。読み直した一覧に無い
+        「already exists」（大文字小文字だけが違う既存タブとの衝突など）は送出する。
 
     プロセス内キャッシュ:
         一度 ensure に成功した (spreadsheet_id, sheet_name) は
@@ -290,39 +504,61 @@ def _ensure_sheet_with_header(
     cache_key = (spreadsheet_id, sheet_name)
     if cache_key in _ENSURED_SHEETS:
         return False
+    if read_budget_s is None:
+        read_budget_s = _SHEETS_WRITE_RETRY_BUDGET_S
 
-    meta = service.spreadsheets().get(
-        spreadsheetId=spreadsheet_id
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-    existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
-
-    was_created = sheet_name not in existing_titles
+    was_created = sheet_name not in _sheet_titles(
+        service, spreadsheet_id, read_budget_s,
+    )
     if was_created:
-        service.spreadsheets().batchUpdate(
-            spreadsheetId=spreadsheet_id,
-            body={
-                "requests": [
-                    {"addSheet": {"properties": {"title": sheet_name}}}
-                ]
-            },
-        ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-        logger.info(f"Sheets: シートを新規作成 ({sheet_name})")
+        try:
+            _execute(service.spreadsheets().batchUpdate(
+                spreadsheetId=spreadsheet_id,
+                body={
+                    "requests": [
+                        {"addSheet": {"properties": {"title": sheet_name}}}
+                    ]
+                },
+            ), write=True)
+        except HttpError as exc:
+            # 作成は反映されたが応答が失われ、再試行が 400「already exists」に
+            # なった（docstring「作成の応答が失われたとき」）。
+            already_exists = exc.status_code == 400 and "already exists" in exc.reason
+            if not already_exists or sheet_name not in _sheet_titles(
+                service, spreadsheet_id, read_budget_s,
+            ):
+                raise
+            logger.info(
+                f"Sheets: シート作成の応答が失われましたが、作成済みを確認しました "
+                f"({sheet_name})"
+            )
+        else:
+            logger.info(f"Sheets: シートを新規作成 ({sheet_name})")
 
     # ヘッダー range は列数に合わせて A1:<最終列>1 を組み立てる。
     last_col = chr(ord("A") + len(header) - 1)
-    header_range = f"{sheet_name}!A1:{last_col}1"
-    current = service.spreadsheets().values().get(
+    header_range = _range(sheet_name, f"A1:{last_col}1")
+    current = _execute(service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
         range=header_range,
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-    if not current.get("values"):
-        service.spreadsheets().values().update(
+    ), budget_s=read_budget_s)
+    current_values = current.get("values")
+    extend = bool(
+        extend_header and current_values and current_values[0] == header[:-1]
+    )
+    if not current_values or extend:
+        _execute(service.spreadsheets().values().update(
             spreadsheetId=spreadsheet_id,
             range=header_range,
             valueInputOption="RAW",
             body={"values": [header]},
-        ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-        logger.info(f"Sheets: シートのヘッダーを書き込み ({sheet_name})")
+        ), write=True)
+        if extend:
+            logger.info(
+                f"Sheets: シートのヘッダーに「{header[-1]}」列を追加 ({sheet_name})"
+            )
+        else:
+            logger.info(f"Sheets: シートのヘッダーを書き込み ({sheet_name})")
 
     _ENSURED_SHEETS.add(cache_key)
     return was_created
@@ -344,9 +580,12 @@ def _ensure_output_sheet(
     spreadsheet_id: str,
     sheet_name: str,
 ) -> None:
-    """出力一覧シート（6列）が無ければ作成し、ヘッダー行を書き込む。"""
+    """出力一覧シート（7列）が無ければ作成し、ヘッダー行を書き込む。
+
+    修正前の 6 列ヘッダーのままのタブには G 列「元ファイル名」の見出しを足す。
+    """
     _ensure_sheet_with_header(
-        service, spreadsheet_id, sheet_name, _OUTPUT_HEADER
+        service, spreadsheet_id, sheet_name, _OUTPUT_HEADER, extend_header=True
     )
 
 
@@ -400,9 +639,9 @@ def get_processed_management_numbers(
 
     # 出力一覧シートがまだ作成されていない（初回実行）場合、A2:A の取得は
     # 400 エラーになる。シート一覧を先に確認し、未作成なら空集合で返す。
-    meta = service.spreadsheets().get(
+    meta = _execute(service.spreadsheets().get(
         spreadsheetId=spreadsheet_id
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ))
     existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
     if sheet_name not in existing_titles:
         logger.info(
@@ -410,10 +649,10 @@ def get_processed_management_numbers(
         )
         return set()
 
-    result = service.spreadsheets().values().get(
+    result = _execute(service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A2:A",
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        range=_range(sheet_name, "A2:A"),
+    ))
 
     rows = result.get("values", [])
     processed = {
@@ -425,6 +664,160 @@ def get_processed_management_numbers(
         f"Sheets: 処理済み管理番号 {len(processed)}件を取得 ({sheet_name})"
     )
     return processed
+
+
+# 出力一覧の D 列「実践事例名」がこれで始まる行は、メイン実践事例の行ではない
+# （添付資料の行・チーム配布の行）。
+_NON_MAIN_ROW_MARKERS = ("【添付資料】", "【チーム配布】")
+
+
+def _is_main_row(management_number: str, sample_name: str) -> bool:
+    """出力一覧の行（strip 済みの A 列・D 列）がメイン実践事例の行か。
+
+    A 列が管理番号そのもの（空・「完了」マーカー・メモでない）で、D 列が
+    ``【添付資料】`` / ``【チーム配布】`` で始まらない行。修正前の行の判定
+    （``get_legacy_management_numbers``）と記録済みメインの出力先
+    （``get_recorded_main_destinations``）が同じ規則を使うためのもの。
+    """
+    return (
+        bool(management_number)
+        and extract_management_number(management_number) == management_number
+        and not sample_name.startswith(_NON_MAIN_ROW_MARKERS)
+    )
+
+
+def get_legacy_management_numbers(
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+) -> set[str]:
+    """出力一覧シートのうち、修正前の形式で記録された行の A 列（管理番号）の集合を返す。
+
+    修正前のコードは管理番号を切り詰めて記録していた（``256-04-03`` を
+    ``256-04-0`` として記録）。修正後の行は G 列「元ファイル名」から A 列の
+    管理番号が再現できる（``extract_management_number(G) == A``）。再現できない
+    行（G 列が空・メモ書き・A 列が切り詰めのまま）を修正前の行とみなす。
+    ``run_common.resolve_processed_keys`` が、こうした行に記録済みの PDF を
+    再処理しないために使う。
+
+    メイン実践事例の行だけを見る（``_is_main_row``。``get_recorded_main_destinations``
+    と同じ除外）: 添付資料の行・チーム配布の行・A 列が管理番号でない行（「完了」
+    マーカー・メモ）は数えない。修正前の添付資料の行の A 列は添付資料自身の番号
+    （``256-04-1【添付資料】…`` なら ``256-04-1``）で、数えると旧ルールで同じ番号に
+    なる未処理のメイン（``256-04-12【B3】読書…`` / ``256-04-11-0【B3】チーム実践…``）
+    が処理済みと判定され、永久にスキップされる。
+
+    Returns:
+        修正前の行の管理番号の集合。シート未作成なら空集合。
+    """
+    spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
+    if not spreadsheet_id:
+        raise ValueError("SPREADSHEET_IDが設定されていません")
+    sheet_name = sheet_name or OUTPUT_SHEET_NAME
+
+    service = _cached_sheets_service()
+    meta = _execute(service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id
+    ))
+    existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+    if sheet_name not in existing_titles:
+        return set()
+
+    result = _execute(service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=_range(sheet_name, "A2:G"),
+    ))
+    legacy: set[str] = set()
+    for row in result.get("values", []):
+        cells = (list(row) + [""] * 7)[:7]
+        mgmt = (cells[0] or "").strip()
+        sample_name = (cells[3] or "").strip()
+        source_file_name = (cells[6] or "").strip()
+        if (
+            _is_main_row(mgmt, sample_name)
+            and extract_management_number(source_file_name) != mgmt
+        ):
+            legacy.add(mgmt)
+    logger.info(
+        f"Sheets: 修正前の形式の行の管理番号 {len(legacy)}件を取得 ({sheet_name})"
+    )
+    return legacy
+
+
+class RecordedMains(NamedTuple):
+    """出力一覧シートに記録済みのメイン実践事例の出力先（``get_recorded_main_destinations``）。
+
+    Attributes:
+        exact: 修正後の行（G 列「元ファイル名」から A 列の管理番号が再現できる =
+            その PDF 自身の行）。``{管理番号: (医院名, 個人名)}``。同じ管理番号の
+            行が複数あれば後の行。
+        legacy: 修正前の形式の行（それ以外）。A 列は切り詰めた番号のことがあり
+            （宿題 ``256-04-03`` の行が ``256-04-0``）、別のファイルの行かもしれない。
+            ``{A 列の値: (医院名, 個人名)}``。同じ A 列の行どうしで出力先が
+            食い違えば値は None（出力先を 1 つに決められない）。
+    """
+
+    exact: dict[str, tuple[str, str]]
+    legacy: dict[str, tuple[str, str] | None]
+
+
+def get_recorded_main_destinations(
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+) -> RecordedMains:
+    """出力一覧シートに記録済みのメイン実践事例の出力先（医院名・個人名）を返す。
+
+    過去の実行でメイン（``X-0``）を処理済みで、添付資料（``X-1``…）だけが
+    後から入力フォルダに入ったとき、添付資料をメインと同じ
+    ``<医院>/<個人>/`` フォルダへコピーするために使う
+    （``run_common.resolve_attachment_case``）。
+
+    添付資料の行（D 列が ``【添付資料】`` で始まる）・チーム配布の行
+    （``【チーム配布】``）・管理番号でない A 列（「完了」マーカー等）は除き
+    （``_is_main_row``）、残りを G 列「元ファイル名」で修正後の行と修正前の
+    形式の行に分ける（``RecordedMains``）。
+
+    Returns:
+        ``RecordedMains``。シート未作成なら両方とも空。
+    """
+    spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
+    if not spreadsheet_id:
+        raise ValueError("SPREADSHEET_IDが設定されていません")
+    sheet_name = sheet_name or OUTPUT_SHEET_NAME
+
+    service = _cached_sheets_service()
+    meta = _execute(service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id
+    ))
+    existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+    if sheet_name not in existing_titles:
+        return RecordedMains(exact={}, legacy={})
+
+    result = _execute(service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=_range(sheet_name, "A2:G"),
+    ))
+    exact: dict[str, tuple[str, str]] = {}
+    legacy: dict[str, tuple[str, str] | None] = {}
+    for row in result.get("values", []):
+        cells = (list(row) + [""] * 7)[:7]
+        mgmt = (cells[0] or "").strip()
+        sample_name = (cells[3] or "").strip()
+        source_file_name = (cells[6] or "").strip()
+        if not _is_main_row(mgmt, sample_name):
+            continue
+        destination = (cells[1] or "", cells[2] or "")
+        if extract_management_number(source_file_name) == mgmt:
+            exact[mgmt] = destination
+        elif mgmt not in legacy:
+            legacy[mgmt] = destination
+        elif legacy[mgmt] != destination:
+            legacy[mgmt] = None  # 同じ番号の修正前の行どうしで出力先が食い違う
+    ambiguous = sum(1 for value in legacy.values() if value is None)
+    logger.info(
+        f"Sheets: 記録済みメイン実践事例 {len(exact)}件 + 修正前の形式の行の番号 "
+        f"{len(legacy)}件（うち出力先が食い違う番号 {ambiguous}件）を取得 ({sheet_name})"
+    )
+    return RecordedMains(exact=exact, legacy=legacy)
 
 
 def get_recorded_attachment_names(
@@ -449,17 +842,17 @@ def get_recorded_attachment_names(
     sheet_name = sheet_name or OUTPUT_SHEET_NAME
 
     service = _cached_sheets_service()
-    meta = service.spreadsheets().get(
+    meta = _execute(service.spreadsheets().get(
         spreadsheetId=spreadsheet_id
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ))
     existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
     if sheet_name not in existing_titles:
         return set()
 
-    result = service.spreadsheets().values().get(
+    result = _execute(service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!D2:D",
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        range=_range(sheet_name, "D2:D"),
+    ))
     rows = result.get("values", [])
     recorded = {
         row[0].strip()
@@ -481,8 +874,10 @@ def append_output_record(
     spreadsheet_id: str | None = None,
     sheet_name: str | None = None,
     processed_at: str | None = None,
+    source_file_name: str = "",
+    member_rows: list[dict[str, str]] | None = None,
 ) -> None:
-    """出力一覧シートに1行追加する（管理番号 / 医院名 / 個人名 / 実践事例名 / Drive URL / 処理日時）。
+    """出力一覧シートに1行追加する（管理番号 / 医院名 / 個人名 / 実践事例名 / Drive URL / 処理日時 / 元ファイル名）。
 
     Args:
         management_number: 管理番号（PDF ファイル名先頭から抽出済み。
@@ -494,6 +889,15 @@ def append_output_record(
         spreadsheet_id: スプレッドシートID（省略時は設定値）
         sheet_name: シート名（省略時は設定値 ``OUTPUT_SHEET_NAME``）
         processed_at: 処理日時文字列（省略時は現在時刻 ISO形式）
+        source_file_name: 元ファイル名（G 列）。管理番号 ``management_number`` を
+            抽出した PDF のファイル名（メイン = その PDF、チーム配布 = 報告者の PDF、
+            添付資料 = その添付資料）。重複判定で修正前の行と見分けるのに使う。
+        member_rows: チーム事例の配布先メンバーの行（各 ``clinic_name`` /
+            ``person_name`` / ``sample_name`` / ``drive_url``）。報告者の行より前に、
+            報告者の行と **同じ 1 回の追記** で書く（管理番号・処理日時・元ファイル名は
+            報告者と同じ）。行ごとに追記すると、報告者の行だけ書けなかったときに
+            同じ管理番号のメンバー行が残り、次の実行でその PDF が処理済みと判定されて
+            報告者の行が欠けたままになる。
     """
     spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
     if not spreadsheet_id:
@@ -501,36 +905,47 @@ def append_output_record(
     sheet_name = sheet_name or OUTPUT_SHEET_NAME
     processed_at = processed_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    rows = [
+        [
+            management_number,
+            member["clinic_name"],
+            member["person_name"],
+            member["sample_name"],
+            member["drive_url"],
+            processed_at,
+            source_file_name,
+        ]
+        for member in member_rows or []
+    ]
+    rows.append([
+        management_number,
+        clinic_name,
+        person_name,
+        sample_name,
+        drive_url,
+        processed_at,
+        source_file_name,
+    ])
+
     service = _cached_sheets_service()
     _ensure_output_sheet(service, spreadsheet_id, sheet_name)
 
-    _throttle_sheets_write()
-    service.spreadsheets().values().append(
+    _execute(service.spreadsheets().values().append(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A:F",
+        range=_range(sheet_name, "A:G"),
         # RAW: 各値を入力された文字列のまま格納する。USER_ENTERED だと
         # 処理日時 "2026-05-21 14:28:42" が日付シリアル値（46163.23... など）に
         # 変換され、列の書式次第で生の数値が表示されてしまう。
         valueInputOption="RAW",
         insertDataOption="INSERT_ROWS",
-        body={
-            "values": [
-                [
-                    management_number,
-                    clinic_name,
-                    person_name,
-                    sample_name,
-                    drive_url,
-                    processed_at,
-                ]
-            ]
-        },
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        body={"values": rows},
+    ), write=True)
 
-    logger.info(
-        f"Sheets: 出力一覧に追加 ({management_number} / {mask_name(clinic_name)} / "
-        f"{mask_name(person_name)} / {sample_name})"
-    )
+    for row in rows:
+        logger.info(
+            f"Sheets: 出力一覧に追加 ({row[0]} / {mask_name(row[1])} / "
+            f"{mask_name(row[2])} / {row[3]})"
+        )
 
 
 def append_completion_marker(
@@ -560,14 +975,13 @@ def append_completion_marker(
     service = _cached_sheets_service()
     _ensure_output_sheet(service, spreadsheet_id, sheet_name)
 
-    _throttle_sheets_write()
-    service.spreadsheets().values().append(
+    _execute(service.spreadsheets().values().append(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A:F",
+        range=_range(sheet_name, "A:F"),
         valueInputOption="RAW",
         insertDataOption="INSERT_ROWS",
         body={"values": [["完了", completed_at, summary, "", "", ""]]},
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ), write=True)
     logger.info(
         f"Sheets: 完了マーカーを追記 ({sheet_name}, {completed_at}, {summary})"
     )
@@ -612,17 +1026,56 @@ def append_batch_record(
     )
 
     recorded_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    _throttle_sheets_write()
-    service.spreadsheets().values().append(
+    _execute(service.spreadsheets().values().append(
         spreadsheetId=spreadsheet_id,
-        range=f"{BATCH_STATE_SHEET_NAME}!A:D",
+        range=_range(BATCH_STATE_SHEET_NAME, "A:D"),
         valueInputOption="RAW",
         insertDataOption="INSERT_ROWS",
         body={"values": [[recorded_at, target_sheet_name, batch_id, status]]},
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ), write=True)
     logger.info(
         f"Sheets: バッチ状態を記録 ({target_sheet_name} / {batch_id} / {status})"
     )
+
+
+def _batch_state_rows(
+    target_sheet_name: str,
+    spreadsheet_id: str | None,
+) -> list[tuple[str, str, str]]:
+    """``_バッチ管理`` タブのうち ``target_sheet_name`` の行を
+    ``(記録日時, バッチID, 状態)`` で返す（記録順）。タブ未作成なら空リスト。
+
+    読み取りの再試行は書き込みと同じ枠（``_SHEETS_WRITE_RETRY_BUDGET_S``）:
+    読めずに未回収バッチを見落とすと再投入（二重課金）になるため、通常の読み取り
+    の 2 分では諦めない。枠を過ぎても読めなければ例外を送出する（空リストを
+    返して「未回収なし」に見せることはしない）。
+    """
+    spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
+    if not spreadsheet_id:
+        raise ValueError("SPREADSHEET_IDが設定されていません")
+
+    service = _cached_sheets_service()
+    meta = _execute(service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id
+    ), budget_s=_SHEETS_WRITE_RETRY_BUDGET_S)
+    existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+    if BATCH_STATE_SHEET_NAME not in existing_titles:
+        return []
+
+    result = _execute(service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=_range(BATCH_STATE_SHEET_NAME, "A2:D"),
+    ), budget_s=_SHEETS_WRITE_RETRY_BUDGET_S)
+
+    rows: list[tuple[str, str, str]] = []
+    for row in result.get("values", []):
+        # 列: [記録日時, 対象シート, バッチID, 状態]
+        if len(row) < 4:
+            continue
+        recorded_at, target, batch_id, status = (str(c).strip() for c in row[:4])
+        if target == target_sheet_name and batch_id:
+            rows.append((recorded_at, batch_id, status))
+    return rows
 
 
 def get_open_batch_ids(
@@ -634,41 +1087,20 @@ def get_open_batch_ids(
     ``step=all`` 実行の冒頭で呼び、未回収バッチがあれば **再投入せず** 結果
     回収から再開する（二重課金防止）。判定は append-only ログの集約:
     同じバッチ ID に ``回収完了`` / ``期限切れ`` 行が 1 つでもあれば closed。
+    読み取りの再試行は書き込みと同じ枠（``_batch_state_rows``）。
 
     Returns:
         未回収バッチ ID のリスト（投入記録の出現順）。シート未作成なら空。
     """
-    spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
-    if not spreadsheet_id:
-        raise ValueError("SPREADSHEET_IDが設定されていません")
-
-    service = _cached_sheets_service()
-    meta = service.spreadsheets().get(
-        spreadsheetId=spreadsheet_id
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-    existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
-    if BATCH_STATE_SHEET_NAME not in existing_titles:
-        return []
-
-    result = service.spreadsheets().values().get(
-        spreadsheetId=spreadsheet_id,
-        range=f"{BATCH_STATE_SHEET_NAME}!A2:D",
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-    rows = result.get("values", [])
-
     # 挿入順を保持する重複除去キーとして dict を使う（Python 3.7+ の dict は
     # 挿入順を保持する）。以前は list + ``not in``（線形探索）で、append-only
     # ログが年単位で増え続けると重複チェックが O(n²) になっていた
     # （``_バッチ管理`` タブは行を削除しない設計のため行数は増加し続ける）。
     submitted: dict[str, None] = {}
     closed: set[str] = set()
-    for row in rows:
-        # 列: [記録日時, 対象シート, バッチID, 状態]
-        if len(row) < 4:
-            continue
-        target, batch_id, status = row[1].strip(), row[2].strip(), row[3].strip()
-        if target != target_sheet_name or not batch_id:
-            continue
+    for _recorded_at, batch_id, status in _batch_state_rows(
+        target_sheet_name, spreadsheet_id,
+    ):
         if status == BATCH_STATE_SUBMITTED:
             submitted.setdefault(batch_id, None)
         elif status in (BATCH_STATE_DONE, BATCH_STATE_EXPIRED):
@@ -680,6 +1112,28 @@ def get_open_batch_ids(
             f"Sheets: 未回収バッチを検出 ({target_sheet_name}): {open_ids}"
         )
     return open_ids
+
+
+def get_batch_submitted_at(
+    target_sheet_name: str,
+    batch_id: str,
+    spreadsheet_id: str | None = None,
+) -> datetime | None:
+    """``_バッチ管理`` に記録された、そのバッチの投入日時（最初の「投入済み」行）。
+
+    記録日時は ``append_batch_record`` が書いた ``%Y-%m-%d %H:%M:%S``（実行環境の
+    時刻）。行が無い・読めない形式なら None（呼び出し側は「新しいかもしれない」
+    として安全側に扱う）。
+    """
+    for recorded_at, bid, status in _batch_state_rows(
+        target_sheet_name, spreadsheet_id,
+    ):
+        if bid == batch_id and status == BATCH_STATE_SUBMITTED:
+            try:
+                return datetime.strptime(recorded_at, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+    return None
 
 
 def get_recorded_clinic_numbers(
@@ -710,9 +1164,9 @@ def get_recorded_clinic_numbers(
 
     # 医院シートがまだ作成されていない（初回実行）場合、A2:A の取得は
     # 400 エラーになる。シート一覧を先に確認し、未作成なら空集合で返す。
-    meta = service.spreadsheets().get(
+    meta = _execute(service.spreadsheets().get(
         spreadsheetId=spreadsheet_id
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ))
     existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
     if sheet_name not in existing_titles:
         logger.info(
@@ -721,10 +1175,10 @@ def get_recorded_clinic_numbers(
         )
         return set()
 
-    result = service.spreadsheets().values().get(
+    result = _execute(service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A2:A",
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        range=_range(sheet_name, "A2:A"),
+    ))
 
     rows = result.get("values", [])
     recorded = {
@@ -766,10 +1220,9 @@ def append_clinic_folder_record(
     service = _cached_sheets_service()
     _ensure_clinic_sheet(service, spreadsheet_id, sheet_name)
 
-    _throttle_sheets_write()
-    service.spreadsheets().values().append(
+    _execute(service.spreadsheets().values().append(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A:C",
+        range=_range(sheet_name, "A:C"),
         # RAW: 各値を入力された文字列のまま格納する（医院番号の先頭ゼロや
         # URL が数式・数値に解釈されないようにする）。
         valueInputOption="RAW",
@@ -779,7 +1232,7 @@ def append_clinic_folder_record(
                 [clinic_number, clinic_name, clinic_folder_url]
             ]
         },
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ), write=True)
 
     logger.info(
         f"Sheets: 医院フォルダURLシートに追加 "
@@ -817,9 +1270,9 @@ def get_recorded_team_names(
 
     # チームシートがまだ作成されていない（初回実行）場合、A2:A の取得は
     # 400 エラーになる。シート一覧を先に確認し、未作成なら空集合で返す。
-    meta = service.spreadsheets().get(
+    meta = _execute(service.spreadsheets().get(
         spreadsheetId=spreadsheet_id
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ))
     existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
     if sheet_name not in existing_titles:
         logger.info(
@@ -828,10 +1281,10 @@ def get_recorded_team_names(
         )
         return set()
 
-    result = service.spreadsheets().values().get(
+    result = _execute(service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A2:A",
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        range=_range(sheet_name, "A2:A"),
+    ))
 
     rows = result.get("values", [])
     recorded = {
@@ -871,10 +1324,9 @@ def append_team_folder_record(
     service = _cached_sheets_service()
     _ensure_team_sheet(service, spreadsheet_id, sheet_name)
 
-    _throttle_sheets_write()
-    service.spreadsheets().values().append(
+    _execute(service.spreadsheets().values().append(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A:B",
+        range=_range(sheet_name, "A:B"),
         # RAW: 各値を入力された文字列のまま格納する（チーム名や URL が
         # 数式・数値に解釈されないようにする）。
         valueInputOption="RAW",
@@ -884,7 +1336,7 @@ def append_team_folder_record(
                 [team_name, team_folder_url]
             ]
         },
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ), write=True)
 
     logger.info(
         f"Sheets: チームフォルダURLシートに追加 "
@@ -1019,37 +1471,66 @@ def _levenshtein_distance(a: str, a_other: str) -> int:
     return previous[-1]
 
 
+def _is_master_record_row(row: list[Any]) -> bool:
+    """参加者マスターの 1 行がレコードか（管理番号・医院名のどちらかが空白以外）。
+
+    ``read_master_records`` の読み飛ばし規則と ``list_master_sheet_tabs`` の
+    件数計算で共有する（両者の件数が食い違わないように）。
+    """
+    return any((cell or "").strip() for cell in row[:2])
+
+
 def list_master_sheet_tabs(
     spreadsheet_id: str | None = None,
-) -> list[str]:
-    """スプレッドシートのタブ名から ``参加者マスター(...)`` 形式のものを全列挙する。
+) -> dict[str, int]:
+    """``参加者マスター(...)`` 形式のタブを全列挙し、各タブの参加者件数を返す。
 
-    target_folder モードでセミナー名の名寄せ（フォルダ名がセミナー名を含む場合に
-    対応するマスタータブを参照する）に使う。タブ名の一致判定は呼び出し側で行うため、
-    本関数は形式マッチした生のタブ名リストを返すだけ。
+    target_folder モードの事前チェック（``discover.resolve_context``）で、
+    どのマスタータブを使うか・それが空でないかを **書き込み前に** 判定するのに
+    使う。タブ名の一致判定は呼び出し側で行う。読み取り専用（タブの作成や
+    ヘッダーの書き込みは一切しない）。
+
+    件数は 2 行目以降で A 列（管理番号）か B 列（医院名）が空白以外の行数
+    （``read_master_records`` が読み込むレコード数と同じ規則）。全タブ分を
+    ``values().batchGet`` 1 回で取得する。
 
     Returns:
-        ``"参加者マスター("`` で始まり ``")"`` で終わるタブ名のリスト（API 戻り順）。
-        該当タブが無ければ空リスト。
+        ``{タブ名: 件数}``（API 戻り順）。該当タブが無ければ空 dict。
     """
     spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
     if not spreadsheet_id:
         raise ValueError("SPREADSHEET_IDが設定されていません")
 
     service = _cached_sheets_service()
-    meta = service.spreadsheets().get(
+    meta = _execute(service.spreadsheets().get(
         spreadsheetId=spreadsheet_id,
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    ))
     titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
-    matched = [
+    tabs = [
         t for t in titles
         if t.startswith("参加者マスター(") and t.endswith(")")
     ]
+
+    counts: dict[str, int] = {}
+    if tabs:
+        response = _execute(service.spreadsheets().values().batchGet(
+            spreadsheetId=spreadsheet_id,
+            ranges=[_range(t, "A2:B") for t in tabs],
+        ))
+        # valueRanges は ranges と同じ順序で 1 対 1 に返る（API 仕様）。
+        for tab, value_range in zip(
+            tabs, response.get("valueRanges", []), strict=True,
+        ):
+            counts[tab] = sum(
+                1 for row in value_range.get("values", [])
+                if _is_master_record_row(row)
+            )
+
+    listing = ", ".join(f"{t}={n}件" for t, n in counts.items()) or "なし"
     logger.info(
-        f"Sheets: 参加者マスタータブ候補 {len(matched)} 件を検出 "
-        f"(spreadsheet={spreadsheet_id})"
+        f"Sheets: 参加者マスタータブ候補 {len(counts)} 件: {listing}"
     )
-    return matched
+    return counts
 
 
 def _ensure_master_sheet(
@@ -1066,8 +1547,11 @@ def _ensure_master_sheet(
     Returns:
         本呼び出しで新規作成したなら True。既存タブを再利用したなら False。
     """
+    # 実行開始時の読み取り（まだ何も書いていない）なので、準備の読み取りも
+    # 通常の読み取りの枠（2 分）で諦める。
     was_created = _ensure_sheet_with_header(
-        service, spreadsheet_id, sheet_name, _MASTER_SHEET_HEADER
+        service, spreadsheet_id, sheet_name, _MASTER_SHEET_HEADER,
+        read_budget_s=_SHEETS_READ_RETRY_BUDGET_S,
     )
     if was_created:
         logger.warning(
@@ -1081,8 +1565,8 @@ def _ensure_master_sheet(
 
 
 # 参加者マスターのプロセス内キャッシュ（key = (spreadsheet_id, sheet_name)）。
-# batch モードは strict ガード（step1）と step4 で同じタブを 2 回読む。
-# 「同一ラン内でマスターは不変」という既存前提（Step4 docstring の
+# batch モードは未回収バッチの回収（resume）と通常フローの step4 で同じタブを
+# 2 回読み得る。「同一ラン内でマスターは不変」という既存前提（Step4 docstring の
 # 「スナップショット」・``find_or_create_clinic_folder`` のコメント）に従い
 # メモ化する。1 ラン = 1 プロセスなので staleness は問題にならない。
 _MASTER_CACHE: dict[tuple[str, str], list["MasterRecord"]] = {}
@@ -1096,21 +1580,26 @@ def reset_master_records_cache() -> None:
 def read_master_records(
     spreadsheet_id: str | None = None,
     sheet_name: str | None = None,
+    *,
+    create_if_missing: bool = True,
 ) -> list[MasterRecord]:
     """参加者マスターシートを全件読み取る（プロセス内メモ化つき）。
 
-    シートが存在しなければ自動作成（ヘッダーのみ書き込む）して空リストを返す。
+    シートが存在しなければ自動作成（ヘッダーのみ書き込む）して空リストを返す
+    （``create_if_missing=False`` のときは作成せず WARNING を出して空リスト）。
     形式不正のメール (``_validate_email`` で False) は警告して空扱い、行自体は
     残す（医院名 lookup には使えるため）。医院管理番号も医院名も両方空の行は
     空行として読み飛ばす。
 
     同一プロセス内の 2 回目以降はキャッシュを返す（同一ラン内でマスターは
-    不変というスナップショット前提。batch の step1 strict ガード + step4 の
-    二重読みを 1 読みに削減する）。
+    不変というスナップショット前提）。
 
     Args:
         spreadsheet_id: スプレッドシート ID。省略時は ``config.SPREADSHEET_ID``。
         sheet_name: タブ名。省略時は ``MASTER_SHEET_NAME``。
+        create_if_missing: False ならタブを自動作成しない（読み取り専用）。
+            target_folder モードは、空タブを作ると後の名寄せで誤って選ばれる
+            ため False で呼ぶ。プロファイルモードは従来どおり True。
 
     Returns:
         全行を ``MasterRecord`` のリストで返す。空行はスキップ。
@@ -1126,12 +1615,24 @@ def read_master_records(
         return cached
 
     service = _cached_sheets_service()
-    was_created = _ensure_master_sheet(service, spreadsheet_id, sheet_name)
+    if create_if_missing:
+        _ensure_master_sheet(service, spreadsheet_id, sheet_name)
+    else:
+        meta = _execute(service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+        ))
+        titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+        if sheet_name not in titles:
+            logger.warning(
+                f"Sheets: 参加者マスタータブ '{sheet_name}' がありません"
+                f"（自動作成はしません）"
+            )
+            return []
 
-    result = service.spreadsheets().values().get(
+    result = _execute(service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A:F",
-    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        range=_range(sheet_name, "A:F"),
+    ))
 
     rows = result.get("values", [])
     if not rows:
@@ -1159,7 +1660,7 @@ def read_master_records(
         team = (row[5] or "").strip()
 
         # 管理番号も医院名も両方空の行は無視（空行 / コメント行扱い）
-        if not management_number and not clinic_name:
+        if not _is_master_record_row(row):
             continue
 
         if email and not _validate_email(email):
@@ -1291,14 +1792,20 @@ def lookup_participant_by_management_number(
     records: list[MasterRecord],
     pdf_management_number: str,
 ) -> MasterRecord | None:
-    """PDF の管理番号（``NNN-NN-N``）から参加者マスターの行を引く。
+    """PDF の管理番号（例 ``256-04-11-0``）から参加者マスターの行を引く。
 
     マスターの管理番号は個人単位の ``NNN-NN``（2 セグメント）、PDF の管理番号
-    は提出単位の ``NNN-NN-N``（3 セグメント）。前方一致
+    は提出単位のコード全体。前方一致
     （``pdf_mgmt == master_mgmt`` または ``pdf_mgmt.startswith(master_mgmt + "-")``）
-    で個人行を特定する。添付資料のメイン非依存ルーティング（対応するメイン PDF
-    が同一ラン内で処理されない場合でも、マスターだけで
-    ``(医院番号, 医院名, 個人名)`` を解決する）に使う。
+    で個人行を特定する。
+
+    PDF の ``NNN-NN`` が個人のキーとして正しいのは **チーム事例だけ**（ユーザー
+    確認済みの運用で、チーム事例の PDF の ``NNN-NN`` はマスターの個人番号と一致
+    する）。チーム事例の報告者の特定（``run_common.resolve_person_name`` /
+    ``distribute_team_copies`` / ``distribute_to_team_folder``。3 か所とも同じ
+    キーで引くので、報告者のフォルダと配布先が食い違わない）にだけ使う。
+    通常の実践事例・添付資料では 2 番目のセグメントが提出の通し番号で、個人番号
+    ではない（実測で約 3 割が別人になる）。個人の推定やフォールバックに使わないこと。
 
     Returns:
         マッチした ``MasterRecord``。複数マッチ時は管理番号が最長の行

@@ -1,13 +1,17 @@
 """pdf_reader モジュールのテスト。"""
 
+import base64
 import io
 import unittest
 
+from PIL import Image, ImageDraw
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
+from src.comment_generator import document_base64_for
 from src.pdf_reader import extract_text
 from src.utils import ensure_fonts
 from src.config import FONT_REGULAR
@@ -77,6 +81,26 @@ class TestPdfReader(unittest.TestCase):
         c.save()
         result = extract_text(buf.getvalue())
         self.assertEqual(result, "")
+
+    def test_scanned_image_pdf_returns_empty_and_goes_document_mode(self):
+        """スキャン画像だけの PDF（文字層なし）→ 抽出は空、PDF ごと AI に渡す。"""
+        img = Image.new("RGB", (600, 800), "white")
+        draw = ImageDraw.Draw(img)
+        for y in range(80, 720, 40):  # 手書き報告の行に見立てた線
+            draw.line((60, y, 540, y), fill="black", width=3)
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=A4)
+        c.drawImage(ImageReader(img), 0, 0, width=A4[0], height=A4[1])
+        c.showPage()
+        c.save()
+        pdf_data = buf.getvalue()
+
+        text = extract_text(pdf_data)
+
+        self.assertEqual(text, "")
+        b64 = document_base64_for(text, pdf_data)
+        self.assertIsNotNone(b64)
+        self.assertEqual(base64.b64decode(b64 or ""), pdf_data)
 
     def test_large_text_extraction(self):
         """大量テキストのPDFから正常に抽出できること。"""

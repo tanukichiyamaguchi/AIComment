@@ -18,14 +18,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from src import batch_main, main
+from src import batch_main, comment_generator, main
 from src.config import LOGS_DIR
+from src.sheets_client import RecordedMains
 
 
 # ── 共通 env vars（プロファイル loader が必要とするシークレット名） ──
@@ -47,7 +49,7 @@ _PROFILE_ENV = {
 def _make_pdf_files(n: int) -> list[dict]:
     """仮想 PDF メタデータを n 件返す。
 
-    実践事例 PDF と同様に、ファイル名先頭へ ``NNN-NN-N`` 形式の管理番号を
+    実践事例 PDF と同様に、ファイル名先頭へ管理番号（メインの ``X-0`` の形）を
     埋め込む（``extract_management_number`` の入力になる）。i 件目は
     ``00i-00-0pdf_000i.pdf`` → 管理番号 ``00i-00-0``。
     """
@@ -90,6 +92,8 @@ def _install_main_mocks(
         "clinic_folder_id": "clinic_folder_fake",
     }
     mock_reader.extract_text.return_value = "PDFテキスト"
+    # 文字を読み取れる PDF（PDF ごと渡さない）
+    mock_gen.document_base64_for.return_value = None
     mock_gen.generate_comment_with_metadata.return_value = _make_metadata()
     # pdf_merger.make_output_filename は本物のロジックでテストしたいが、
     # 仕様に従い mock 化。ファイル名は呼び出し側で固定値を返す。
@@ -100,6 +104,11 @@ def _install_main_mocks(
     mock_sheets.read_master_records.return_value = []
     mock_sheets.lookup_clinic_name.return_value = ""
     mock_sheets.lookup_email_by_clinic_and_person.return_value = ""
+    # 出力一覧に記録済みのメイン・修正前の形式の行: なし
+    mock_sheets.get_recorded_main_destinations.return_value = RecordedMains(
+        exact={}, legacy={},
+    )
+    mock_sheets.get_legacy_management_numbers.return_value = set()
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -378,10 +387,10 @@ class TestProfileCrossContamination(unittest.TestCase):
 
 
 class TestManagementNumberFromFilename(unittest.TestCase):
-    """管理番号は実践事例 PDF のファイル名先頭（NNN-NN-N）から抽出される。
+    """管理番号は実践事例 PDF のファイル名先頭のコード全体から抽出される。
 
     自動採番は廃止済み。各 PDF の管理番号は、その PDF のファイル名先頭の
-    8 文字コードと一致しなければならない。
+    コードと一致しなければならない。
     """
 
     def setUp(self):
@@ -491,7 +500,7 @@ class TestManagementNumberFromFilename(unittest.TestCase):
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """先頭が NNN-NN-N でない PDF はスキップされ、warning にファイル名が出る。
+        """先頭が管理番号でない PDF はスキップされ、warning にファイル名が出る。
 
         管理番号を持たない PDF は重複検知が原理的に不可能なため、再実行のたび
         サイレントに再処理せずスキップして可視化する（増分処理 / Q1=B 仕様）。
@@ -548,24 +557,66 @@ class TestMainErrorPaths(unittest.TestCase):
     @patch("src.main.comment_generator")
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
-    def test_main_pdf_extract_failure_skips_safely(
+    def test_main_image_only_pdf_goes_document_mode(
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """pdf_reader.extract_text が空文字を返す → スキップ、シート追記しない。"""
+        """文字を読み取れない PDF（extract_text が空）→ PDF ごと AI に渡して処理する。"""
         _install_main_mocks(
             mock_drive, mock_sheets, mock_gen, mock_reader,
             mock_creator, mock_merger, mock_fonts, pdf_count=3,
         )
-        # 抽出失敗を全件にシミュレート
         mock_reader.extract_text.return_value = ""
+        # 判定は本物の document_base64_for（モジュールは mock 化されているため委譲）
+        mock_gen.document_base64_for.side_effect = (
+            comment_generator.document_base64_for
+        )
 
-        main.run(test_count=0, profile_name="jissen_default")
+        with patch("src.main.gmail_client"):
+            main.run(test_count=0, profile_name="jissen_default")
+
+        expected_b64 = base64.standard_b64encode(b"%PDF-1.4 fake").decode("ascii")
+        self.assertEqual(mock_gen.generate_comment_with_metadata.call_count, 3)
+        for c in mock_gen.generate_comment_with_metadata.call_args_list:
+            self.assertEqual(c.kwargs["pdf_base64"], expected_b64)
+        self.assertEqual(mock_sheets.append_output_record.call_count, 3)
+
+    @patch("src.main.ensure_fonts")
+    @patch("src.main.pdf_merger")
+    @patch("src.main.pdf_creator")
+    @patch("src.main.pdf_reader")
+    @patch("src.main.comment_generator")
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    def test_main_unreadable_oversized_pdf_skips_safely(
+        self, mock_drive, mock_sheets, mock_gen, mock_reader,
+        mock_creator, mock_merger, mock_fonts,
+    ):
+        """文字を読み取れず PDF ごと渡すにも大きすぎる → スキップ、シート追記しない。"""
+        _install_main_mocks(
+            mock_drive, mock_sheets, mock_gen, mock_reader,
+            mock_creator, mock_merger, mock_fonts, pdf_count=3,
+        )
+        mock_reader.extract_text.return_value = ""
+        mock_gen.document_base64_for.side_effect = (
+            comment_generator.document_base64_for
+        )
+
+        # 上限を偽 PDF（13 バイト）より小さくして「大きすぎる」を再現
+        with patch.object(comment_generator, "_MAX_PDF_DOCUMENT_BYTES", 4), \
+                self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            main.run(test_count=0, profile_name="jissen_default")
 
         # シート追記 / Claude / Drive アップロードは一切走らない
         mock_sheets.append_output_record.assert_not_called()
         mock_gen.generate_comment_with_metadata.assert_not_called()
         mock_drive.upload_pdf_to_clinic_person.assert_not_called()
+        skips = [
+            r.getMessage() for r in log_ctx.records
+            if r.getMessage().startswith("テキスト抽出失敗: ")
+        ]
+        self.assertEqual(len(skips), 3)
+        self.assertIn("大きすぎます", skips[0])
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -698,6 +749,8 @@ class TestBatchE2E(unittest.TestCase):
             "clinic_folder_id": "clinic_folder_fake",
         }
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # バッチ状態管理（自動レジューム）: 未回収バッチなし
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -705,8 +758,13 @@ class TestBatchE2E(unittest.TestCase):
         mock_sheets.BATCH_STATE_DONE = "回収完了"
         # 添付資料の記録済みマーカー: なし
         mock_sheets.get_recorded_attachment_names.return_value = set()
-        # マスター単独の添付ルーティング: 未登録
+        # チーム事例の報告者: マスター未登録
         mock_sheets.lookup_participant_by_management_number.return_value = None
+        # 出力一覧に記録済みのメイン・修正前の形式の行: なし
+        mock_sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={}, legacy={},
+        )
+        mock_sheets.get_legacy_management_numbers.return_value = set()
         # チャンク分割: 実物同様に「1 チャンク」を返す
         mock_gen.plan_batch_chunks.side_effect = (
             lambda items: [items] if items else []
@@ -1010,16 +1068,14 @@ class TestLegacyBehaviorRegression(unittest.TestCase):
     @patch("src.main.comment_generator")
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
-    def test_management_number_is_eight_char_code_from_filename(
+    def test_management_number_is_leading_code_from_filename(
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """管理番号は PDF ファイル名先頭の 8 文字 NNN-NN-N コードと一致する。
+        """管理番号は PDF ファイル名先頭のコード全体と一致する。
 
         自動採番（6 桁ゼロパディング連番）は廃止済み。
         """
-        import re
-        _pattern = re.compile(r"^\d{3}-\d{2}-\d$")
         _install_main_mocks(
             mock_drive, mock_sheets, mock_gen, mock_reader,
             mock_creator, mock_merger, mock_fonts, pdf_count=2,
@@ -1027,11 +1083,11 @@ class TestLegacyBehaviorRegression(unittest.TestCase):
 
         main.run(test_count=0, profile_name="jissen_default")
 
-        for c in mock_sheets.append_output_record.call_args_list:
-            mgmt = c.kwargs["management_number"]
-            # NNN-NN-N 形式、計 8 文字
-            self.assertEqual(len(mgmt), 8)
-            self.assertRegex(mgmt, _pattern)
+        self.assertEqual(
+            [c.kwargs["management_number"]
+             for c in mock_sheets.append_output_record.call_args_list],
+            [_expected_mgmt_number(1), _expected_mgmt_number(2)],
+        )
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_creator")
@@ -1175,6 +1231,7 @@ class TestTargetFolderE2E(unittest.TestCase):
             input_folder_id="auto_input_id",
             output_folder_id="auto_output_id",
             output_sheet_name="2024_Q1_実践事例",
+            master_sheet_name="参加者マスター(2024_Q1_実践事例)",
         )
 
     @patch("src.discover.resolve_context")
@@ -1250,6 +1307,8 @@ class TestTargetFolderE2E(unittest.TestCase):
             "clinic_folder_id": "clinic_folder_fake",
         }
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -1426,6 +1485,8 @@ class TestProfileModeRegressionAfterDiscoveryAdded(unittest.TestCase):
             "clinic_folder_id": "clinic_folder_fake",
         }
         mock_reader.extract_text.return_value = "テキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -1560,6 +1621,8 @@ class TestIncrementalDedupE2E(unittest.TestCase):
         mock_drive.list_pdfs.return_value = _make_pdf_files(5)
         mock_drive.download_pdf.return_value = b"%PDF-1.4 fake"
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 最初の 3 件は処理済み
         mock_sheets.get_processed_management_numbers.return_value = {
             _expected_mgmt_number(i) for i in (1, 2, 3)
@@ -1583,8 +1646,8 @@ class TestIncrementalDedupE2E(unittest.TestCase):
 class TestAttachmentPassthroughE2E(unittest.TestCase):
     """添付資料パススルーの E2E（mock ベース）。
 
-    ファイル名に「【添付資料】」を含む PDF は AI 処理せず、同じ管理番号の
-    メイン実践事例 PDF と同じ ``<医院名>/<個人名>/`` フォルダへ元ファイル名
+    ファイル名に「【添付資料】」を含む PDF（``X-1``, ``X-2``…）は AI 処理せず、
+    メイン実践事例 PDF（``X-0``）と同じ ``<医院名>/<個人名>/`` フォルダへ元ファイル名
     のままコピーされる。メイン経路と passthrough 経路が出力（Drive / シート）
     で合流することを検証する。
     """
@@ -1620,10 +1683,10 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """通常モード E2E: メイン + 添付資料が同じ管理番号・同じフォルダに出力。"""
+        """通常モード E2E: メイン（001-01-0）+ 添付資料（001-01-1）が同じフォルダに出力。"""
         mock_drive.list_pdfs.return_value = [
             {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-            {"id": "id_att", "name": "001-01-0【添付資料】補足資料.pdf"},
+            {"id": "id_att", "name": "001-01-1【添付資料】補足資料.pdf"},
         ]
         mock_drive.download_pdf.return_value = b"%PDF-1.4 fake"
         mock_drive.upload_pdf_to_clinic_person.return_value = {
@@ -1663,17 +1726,21 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         self.assertEqual(clinic_numbers, {"001"})
         self.assertEqual(clinics, {"山田歯科"})
         self.assertEqual(persons, {"田中太郎"})
-        # シートは 2 行。両方とも管理番号 001-01-0。メイン処理が先、添付資料が後。
+        # シートは 2 行。管理番号はそれぞれ自分自身のコード（G 列は元ファイル名）。
+        # メイン処理が先、添付資料が後。
         self.assertEqual(mock_sheets.append_output_record.call_count, 2)
         rows = mock_sheets.append_output_record.call_args_list
         self.assertEqual(
-            {r.kwargs["management_number"] for r in rows}, {"001-01-0"}
+            [(r.kwargs["management_number"], r.kwargs["source_file_name"])
+             for r in rows],
+            [("001-01-0", "001-01-0実践事例.pdf"),
+             ("001-01-1", "001-01-1【添付資料】補足資料.pdf")],
         )
         # メイン行（実践事例タイトル）→ 添付資料行（【添付資料】始まり）の順
         self.assertEqual(rows[0].kwargs["sample_name"], "事例タイトル")
         self.assertEqual(
             rows[1].kwargs["sample_name"],
-            "【添付資料】001-01-0【添付資料】補足資料.pdf",
+            "【添付資料】001-01-1【添付資料】補足資料.pdf",
         )
 
     @patch("src.batch_main.ensure_fonts")
@@ -1690,7 +1757,7 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         """Batch モード E2E: 添付資料は Batch API に投げず step4 でコピーされる。"""
         mock_drive.list_pdfs.return_value = [
             {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-            {"id": "id_att", "name": "001-01-0【添付資料】補足資料.pdf"},
+            {"id": "id_att", "name": "001-01-1【添付資料】補足資料.pdf"},
         ]
         mock_drive.download_pdf.return_value = b"%PDF-1.4 fake"
         mock_drive.upload_pdf_to_clinic_person.return_value = {
@@ -1699,6 +1766,8 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         }
         mock_sheets.get_processed_management_numbers.return_value = set()
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -1745,17 +1814,20 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         self.assertEqual(att_upload.kwargs["clinic_name"], "山田歯科")
         self.assertEqual(att_upload.kwargs["person_name"], "田中太郎")
         self.assertEqual(
-            att_upload.kwargs["file_name"], "001-01-0【添付資料】補足資料.pdf"
+            att_upload.kwargs["file_name"], "001-01-1【添付資料】補足資料.pdf"
         )
-        # シート 2 行、両方とも管理番号 001-01-0
+        # シート 2 行。管理番号はそれぞれ自分自身のコード（G 列は元ファイル名）
         self.assertEqual(mock_sheets.append_output_record.call_count, 2)
         rows = mock_sheets.append_output_record.call_args_list
         self.assertEqual(
-            {r.kwargs["management_number"] for r in rows}, {"001-01-0"}
+            [(r.kwargs["management_number"], r.kwargs["source_file_name"])
+             for r in rows],
+            [("001-01-0", "001-01-0実践事例.pdf"),
+             ("001-01-1", "001-01-1【添付資料】補足資料.pdf")],
         )
         self.assertEqual(
             rows[1].kwargs["sample_name"],
-            "【添付資料】001-01-0【添付資料】補足資料.pdf",
+            "【添付資料】001-01-1【添付資料】補足資料.pdf",
         )
 
 
@@ -1899,6 +1971,8 @@ class TestClinicNumberFolderE2E(unittest.TestCase):
         mock_sheets.lookup_clinic_name.return_value = ""
         mock_sheets.lookup_email_by_clinic_and_person.return_value = ""
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -2075,6 +2149,7 @@ class TestMasterSheetIntegrationE2E(unittest.TestCase):
             email=email,
         )
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -2140,6 +2215,7 @@ class TestMasterSheetIntegrationE2E(unittest.TestCase):
         # read_master_records は実行全体で 1 回だけ
         self.assertEqual(mock_sheets.read_master_records.call_count, 1)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.batch_main.pdf_merger")
     @patch("src.batch_main.pdf_creator")
     @patch("src.batch_main.gmail_client")

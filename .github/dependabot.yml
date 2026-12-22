@@ -1,0 +1,12 @@
+# GitHub Actions のバージョン更新 PR を月 1 回、1 本にまとめて作る。
+# Python 依存の更新は CI の deps-refresh ジョブ（成果物 constraints-candidate）で行う。
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

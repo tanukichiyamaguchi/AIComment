@@ -5,15 +5,27 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
+import io
+import logging
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import httplib2
+from googleapiclient.errors import HttpError
+
+from src import comment_generator
 from src import main as main_module
+from src import sheets_client
 from src.comment_generator import PermanentRunFailureError
 from src.discover import DiscoveredContext
+from src.errors import OperatorInputError
 from src.profile import ProfileConfig
+from src.sheets_client import MasterRecord, RecordedMains
 
 
 def _make_profile(**overrides) -> ProfileConfig:
@@ -82,6 +94,8 @@ def _install_run_mocks(
         "clinic_folder_id": "clinic_folder_fake",
     }
     mock_reader.extract_text.return_value = "PDFテキスト"
+    # 文字を読み取れる PDF（PDF ごと渡さない）
+    mock_gen.document_base64_for.return_value = None
     mock_gen.generate_comment_with_metadata.return_value = {
         "clinic_name": "山田歯科",
         "person_name": "田中太郎",
@@ -94,6 +108,11 @@ def _install_run_mocks(
         mock_sheets_client.read_master_records.return_value = []
         mock_sheets_client.lookup_clinic_name.return_value = ""
         mock_sheets_client.lookup_email_by_clinic_and_person.return_value = ""
+        # 既定: 出力一覧に記録済みのメイン・修正前の形式の行は無し
+        mock_sheets_client.get_recorded_main_destinations.return_value = (
+            RecordedMains(exact={}, legacy={})
+        )
+        mock_sheets_client.get_legacy_management_numbers.return_value = set()
 
 
 
@@ -177,7 +196,7 @@ class TestRunUsesProfile(unittest.TestCase):
         mock_merger,
         mock_ensure_fonts,
     ):
-        """管理番号は PDF ファイル名先頭（NNN-NN-N）から抽出され、自動採番しない。"""
+        """管理番号は PDF ファイル名先頭のコード全体から抽出され、自動採番しない。"""
         mock_load_profile.return_value = _make_profile()
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
@@ -215,7 +234,7 @@ class TestRunUsesProfile(unittest.TestCase):
         mock_merger,
         mock_ensure_fonts,
     ):
-        """先頭が NNN-NN-N でないファイルはスキップされ、warning が出る（増分処理）。
+        """先頭が管理番号でないファイルはスキップされ、warning が出る（増分処理）。
 
         管理番号を持たない PDF は重複検知が原理的に不可能なため、毎回再処理
         せずスキップして可視化する（Q1=B / fail-loud）。
@@ -395,8 +414,9 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
 
     ファイル名に「【添付資料】」を含む PDF は実践事例の補足資料であり、
     AI 処理（テキスト抽出 / Claude API / コメントページ生成 / 結合）を
-    一切せず、同じ管理番号のメイン実践事例 PDF と同じ ``<医院名>/<個人名>/``
-    フォルダへ元ファイル名のままコピーする。出力一覧シートにも記録する。
+    一切せず、メイン実践事例 PDF（``X-0``）と同じ ``<医院名>/<個人名>/``
+    フォルダへ元ファイル名のままコピーする（添付資料は ``X-1``, ``X-2``…）。
+    出力一覧シートにも記録する。
     """
 
     @patch("src.main.ensure_fonts")
@@ -418,7 +438,7 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
         mock_merger,
         mock_ensure_fonts,
     ):
-        """添付資料は同じ管理番号のメインと同じ医院/個人フォルダにコピーされる。"""
+        """添付資料（001-01-1）はメイン（001-01-0）と同じ医院/個人フォルダにコピーされる。"""
         mock_load_profile.return_value = _make_profile()
         mock_sheets_client.get_processed_management_numbers.return_value = set()
         _install_run_mocks(
@@ -426,7 +446,7 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "001-01-0【添付資料】補足データ.pdf"},
+                {"id": "id_att", "name": "001-01-1【添付資料】補足データ.pdf"},
             ],
         )
 
@@ -474,7 +494,7 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "001-01-0【添付資料】補足データ.pdf"},
+                {"id": "id_att", "name": "001-01-1【添付資料】補足データ.pdf"},
             ],
         )
 
@@ -487,7 +507,7 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
             for c in mock_gen.generate_comment_with_metadata.call_args_list
         ]
         self.assertNotIn(
-            "001-01-0【添付資料】補足データ.pdf", called_filenames
+            "001-01-1【添付資料】補足データ.pdf", called_filenames
         )
         # コメントページ生成・マージも添付資料に対しては行われない（メイン1件分のみ）
         self.assertEqual(mock_creator.create_comment_page.call_count, 1)
@@ -520,21 +540,27 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "001-01-0【添付資料】補足データ.pdf"},
+                {"id": "id_att", "name": "001-01-1【添付資料】補足データ.pdf"},
             ],
         )
 
         main_module.run(test_count=0, profile_name="jissen_default")
 
         # append は 2 回。添付資料行は sample_name が「【添付資料】<元名>」、
-        # 管理番号・医院名・個人名はメインと同じ。
+        # 管理番号は添付資料自身のコード、医院名・個人名はメインと同じ。
+        # G 列（元ファイル名）はそれぞれのファイル名。
         self.assertEqual(mock_sheets_client.append_output_record.call_count, 2)
+        main_call = mock_sheets_client.append_output_record.call_args_list[0]
+        self.assertEqual(main_call.kwargs["source_file_name"], "001-01-0実践事例.pdf")
         att_call = mock_sheets_client.append_output_record.call_args_list[1]
         self.assertEqual(
             att_call.kwargs["sample_name"],
-            "【添付資料】001-01-0【添付資料】補足データ.pdf",
+            "【添付資料】001-01-1【添付資料】補足データ.pdf",
         )
-        self.assertEqual(att_call.kwargs["management_number"], "001-01-0")
+        self.assertEqual(att_call.kwargs["management_number"], "001-01-1")
+        self.assertEqual(
+            att_call.kwargs["source_file_name"], "001-01-1【添付資料】補足データ.pdf",
+        )
         self.assertEqual(att_call.kwargs["clinic_name"], "山田歯科")
         self.assertEqual(att_call.kwargs["person_name"], "田中太郎")
 
@@ -565,7 +591,7 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "001-01-0【添付資料】補足データ.pdf"},
+                {"id": "id_att", "name": "001-01-1【添付資料】補足データ.pdf"},
             ],
         )
 
@@ -575,7 +601,7 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
         att_upload = mock_drive_client.upload_pdf_to_clinic_person.call_args_list[1]
         self.assertEqual(
             att_upload.kwargs["file_name"],
-            "001-01-0【添付資料】補足データ.pdf",
+            "001-01-1【添付資料】補足データ.pdf",
         )
         # make_output_filename は添付資料には使われない（メイン1件分のみ）
         self.assertEqual(mock_merger.make_output_filename.call_count, 1)
@@ -588,7 +614,7 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
     @patch("src.discover.load_profile")
-    def test_orphan_attachment_skipped_with_warning(
+    def test_attachment_without_main_is_pending_not_error(
         self,
         mock_load_profile,
         mock_drive_client,
@@ -599,34 +625,50 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
         mock_merger,
         mock_ensure_fonts,
     ):
-        """対応するメインがこの実行に無い添付資料はスキップされ warning が出る。"""
+        """メイン（X-0）がこの実行にも出力一覧にも無い添付資料は「添付保留」。
+
+        エラーにはせず、WARNING でメインの管理番号（X-0）を示す。完了マーカーは
+        「エラー 0件」のまま「添付保留 1件」を別枠で示す。参加者マスターの番号
+        から個人を推定しない（別の番号体系のため、誤った人のフォルダに入る）。
+        """
         mock_load_profile.return_value = _make_profile()
         mock_sheets_client.get_processed_management_numbers.return_value = set()
         mock_sheets_client.get_recorded_attachment_names.return_value = set()
-        # マスターにも未登録（メイン非依存ルーティングも不可）
-        mock_sheets_client.lookup_participant_by_management_number.return_value = None
-        # 添付資料の管理番号 002-02-0 に対応するメインは入力に無い
+        # 添付資料 002-02-1 のメイン 002-02-0 は入力にも出力一覧にも無い
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "002-02-0【添付資料】孤児.pdf"},
+                {"id": "id_att", "name": "002-02-1【添付資料】補足.pdf"},
             ],
         )
 
-        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+        with self.assertLogs("jissen_comment", level="INFO") as log_ctx:
             main_module.run(test_count=0, profile_name="jissen_default")
 
-        # メイン 1 件だけ append、孤児添付資料は append されない
+        # メイン 1 件だけ append、保留の添付資料は append されない
         self.assertEqual(mock_sheets_client.append_output_record.call_count, 1)
         appended = mock_sheets_client.append_output_record.call_args.kwargs
         self.assertEqual(appended["management_number"], "001-01-0")
-        # 孤児添付資料は download されない（メイン不在判定が先）
+        # 保留の添付資料は download されない（メイン不在判定が先）
         mock_drive_client.download_pdf.assert_called_once_with("id_main")
-        joined = "\n".join(log_ctx.output)
-        self.assertIn("002-02-0【添付資料】孤児.pdf", joined)
-        self.assertIn("メイン実践事例 PDF がこの実行で処理されておらず", joined)
+        mock_sheets_client.lookup_participant_by_management_number.assert_not_called()
+        warnings = [r.getMessage() for r in log_ctx.records if r.levelname == "WARNING"]
+        self.assertIn(
+            "添付資料を保留（エラーではありません）: 対応するメイン実践事例"
+            "（管理番号 002-02-0）が出力一覧「出力一覧」にまだありません。"
+            "メインを同じ入力フォルダに入れて再実行すると自動でコピーされます: "
+            "002-02-1【添付資料】補足.pdf",
+            warnings,
+        )
+        summary_lines = [r.getMessage() for r in log_ctx.records if "成功: " in r.getMessage()]
+        self.assertIn("添付保留: 1件", summary_lines[-1])
+        self.assertIn("エラー: 0件", summary_lines[-1])
+        marker = mock_sheets_client.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(
+            marker, "成功 1件 / エラー 0件 / スキップ 0件 / 添付保留 1件",
+        )
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -659,14 +701,14 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
             "001-01-0",
         }
         mock_sheets_client.get_recorded_attachment_names.return_value = {
-            "【添付資料】001-01-0【添付資料】補足.pdf",
+            "【添付資料】001-01-1【添付資料】補足.pdf",
         }
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "001-01-0【添付資料】補足.pdf"},
+                {"id": "id_att", "name": "001-01-1【添付資料】補足.pdf"},
             ],
         )
 
@@ -703,23 +745,23 @@ class TestRunAttachmentPassthrough(unittest.TestCase):
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
-                {"id": "id_m1", "name": "001-01-1実践事例.pdf"},
-                {"id": "id_m2", "name": "001-01-2実践事例.pdf"},
+                {"id": "id_m1", "name": "001-01-0実践事例.pdf"},
+                {"id": "id_m2", "name": "001-02-0実践事例.pdf"},
                 {"id": "id_a1", "name": "001-01-1【添付資料】補足.pdf"},
             ],
         )
 
-        # test_count=1 → メインは 001-01-1 のみ処理。添付資料 001-01-1 は
-        # 対応メインが処理されたのでコピーされる。
+        # test_count=1 → メインは 001-01-0 のみ処理。添付資料 001-01-1 は
+        # 対応メイン（001-01-0）が処理されたのでコピーされる。
         main_module.run(test_count=1, profile_name="jissen_default")
 
-        # append は 2 回（メイン 001-01-1 + 添付資料 001-01-1）
+        # append は 2 回（メイン 001-01-0 + 添付資料 001-01-1）
         self.assertEqual(mock_sheets_client.append_output_record.call_count, 2)
         mgmt_nums = [
             c.kwargs["management_number"]
             for c in mock_sheets_client.append_output_record.call_args_list
         ]
-        self.assertEqual(mgmt_nums, ["001-01-1", "001-01-1"])
+        self.assertEqual(mgmt_nums, ["001-01-0", "001-01-1"])
 
 
 class TestRunClinicNumberFolder(unittest.TestCase):
@@ -896,7 +938,7 @@ class TestRunClinicNumberFolder(unittest.TestCase):
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "088-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "088-01-0【添付資料】補足.pdf"},
+                {"id": "id_att", "name": "088-01-1【添付資料】補足.pdf"},
             ],
         )
 
@@ -941,6 +983,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
             email=email,
         )
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1078,6 +1121,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
         self.assertIn("山＊", joined)
         self.assertNotIn("山田歯科", joined)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1130,6 +1174,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
         mock_drive_client.upload_pdf_to_clinic_person.assert_called_once()
         mock_sheets_client.append_output_record.assert_called_once()
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1222,6 +1267,7 @@ class TestRunMasterSheetIntegration(unittest.TestCase):
         # 3 件処理しても read_master_records は 1 回だけ
         self.assertEqual(mock_sheets_client.read_master_records.call_count, 1)
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
     @patch("src.main.pdf_creator")
@@ -1401,10 +1447,12 @@ class TestRunListMode(unittest.TestCase):
         mock_sheets_client,
         mock_drive_client,
     ):
-        """DRIVE_INPUT_ROOT が空なら early return（クラッシュしない）。"""
+        """DRIVE_INPUT_ROOT が空なら OperatorInputError（緑の空振りで終わらせない）。"""
         with patch("src.config.DRIVE_INPUT_ROOT", ""):
-            main_module.run(target_folder="__list__")
+            with self.assertRaises(OperatorInputError) as cm:
+                main_module.run(target_folder="__list__")
 
+        self.assertIn("DRIVE_INPUT_ROOT", str(cm.exception))
         mock_list_names.assert_not_called()
         mock_drive_client.list_pdfs.assert_not_called()
 
@@ -1440,6 +1488,7 @@ class TestRunUsesTargetFolder(unittest.TestCase):
             input_folder_id="auto_input_id",
             output_folder_id="auto_output_id",
             output_sheet_name="2024_Q1_実践事例",
+            master_sheet_name="参加者マスター(2024_Q1_実践事例)",
         )
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
@@ -1483,6 +1532,12 @@ class TestRunUsesTargetFolder(unittest.TestCase):
         self.assertEqual(sheets_kwargs["sheet_name"], "2024_Q1_実践事例")
         self.assertEqual(sheets_kwargs["management_number"], "007-08-9")
 
+        # target_folder モードは事前チェック済みのタブを読むだけ（自動作成しない）
+        mock_sheets_client.read_master_records.assert_called_once_with(
+            sheet_name="参加者マスター(2024_Q1_実践事例)",
+            create_if_missing=False,
+        )
+
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
     @patch("src.discover.load_profile")
@@ -1502,6 +1557,7 @@ class TestRunUsesTargetFolder(unittest.TestCase):
             input_folder_id="x_in",
             output_folder_id="x_out",
             output_sheet_name="x",
+            master_sheet_name="参加者マスター(x)",
         )
         mock_drive_client.list_pdfs.return_value = []
 
@@ -1555,6 +1611,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
             for email, person, path in triples
         ]
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_single_person_single_email_uses_name_as_is(self):
         gmail = MagicMock()
         items = self._items(("a@example.com", "山田太郎", "/tmp/a.pdf"))
@@ -1564,6 +1621,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
         self.assertEqual(call.kwargs["person_name"], "山田太郎")
         self.assertEqual(call.kwargs["pdf_paths"], ["/tmp/a.pdf"])
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_multiple_persons_same_email_uses_combined_name(self):
         """同一メール × 別人 → 'X ほかN名' 形式 + WARNING。"""
         gmail = MagicMock()
@@ -1582,6 +1640,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
         )
         self.assertTrue(any("異なる個人名" in m for m in cm.output))
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_empty_email_creates_separate_draft_with_list_pdf_paths(self):
         """メール空 → 項目ごとに 1 通、pdf_paths は list でラップされる。"""
         gmail = MagicMock()
@@ -1594,6 +1653,7 @@ class TestCreateGroupedDraftsForRun(unittest.TestCase):
         self.assertIsInstance(call.kwargs["pdf_paths"], list)
         self.assertEqual(call.kwargs["pdf_paths"], ["/tmp/a.pdf"])
 
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", True)
     def test_three_persons_same_email_says_hoka_2_mei(self):
         gmail = MagicMock()
         items = self._items(
@@ -1808,7 +1868,7 @@ class TestRunHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
     @patch("src.discover.resolve_context")
-    def test_target_folder_mode_halts_when_master_is_empty(
+    def test_target_folder_mode_halts_when_master_emptied_mid_run(
         self,
         mock_resolve_context,
         mock_drive_client,
@@ -1819,6 +1879,8 @@ class TestRunHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
         mock_merger,
         mock_ensure_fonts,
     ):
+        """事前チェック後にタブが空にされた → ループ前に停止。マーカーは書かない
+        （停止理由は main() が GitHub の実行画面に表示する）。"""
         from src.discover import DiscoveredContext
         from src.run_common import MasterSheetEmptyError
         import src.main as main_module
@@ -1828,37 +1890,35 @@ class TestRunHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
             input_folder_id="auto_in",
             output_folder_id="auto_out",
             output_sheet_name="新人育成塾",
+            master_sheet_name="参加者マスター(新人育成塾)",
         )
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
             mock_sheets_client=mock_sheets_client,
-            pdf_files=[{"id": "id_1", "name": "007-08-9実践事例.pdf"}],
+            pdf_files=[{"id": "id_1", "name": "256-04-03【B3】読書_感想.pdf"}],
         )
-        # マスターは空（タブ未準備の状態を模擬）
+        # 実行中に空になった状態を模擬
         mock_sheets_client.read_master_records.return_value = []
 
         with patch("src.config.DRIVE_INPUT_ROOT", "input_root"), \
              patch("src.config.DRIVE_OUTPUT_ROOT", "output_root"), \
              patch("src.config.SPREADSHEET_ID", "sheet_xxx"):
-            with self.assertRaises(MasterSheetEmptyError):
+            with self.assertRaises(MasterSheetEmptyError) as cm:
                 main_module.run(test_count=0, target_folder="新人育成塾")
 
+        self.assertIn("参加者マスター(新人育成塾)", str(cm.exception))
+        self.assertIn("同じ target_folder で再実行", str(cm.exception))
         # PDF download も Claude 呼び出しも append_output_record も
         # 一度も起きない（ループ前に止まる）
         mock_drive_client.download_pdf.assert_not_called()
         mock_gen.generate_comment_with_metadata.assert_not_called()
         mock_sheets_client.append_output_record.assert_not_called()
-        # 「中止」マーカーを 1 行追記（fail-soft、運用者が気づけるように）
-        marker_calls = [
-            c for c in mock_sheets_client.append_output_record.mock_calls
-        ]
-        # append_completion_marker_safe が内部で別 API を叩く実装の可能性に
-        # 備えて、HARD FAIL ログそのものではなくマーカー追記を間接検証する。
-        # ここでは「append_completion_marker_safe」相当の呼び出しが行われた
-        # ことを検出するため、_marker_record 系の helper を持たない代わりに
-        # sheets_client モジュール属性で append_output_record が呼ばれていない
-        # ことを上で確認 + マーカー本体のテストは run_common 単体で別途行う。
-        del marker_calls  # 明示的に未使用（コメント目的）
+        # 「中止」マーカーも書かない（P-028 改訂: 停止理由は GitHub の実行画面へ）
+        mock_sheets_client.append_completion_marker.assert_not_called()
+        # タブの自動作成もしない
+        mock_sheets_client.read_master_records.assert_called_once_with(
+            sheet_name="参加者マスター(新人育成塾)", create_if_missing=False,
+        )
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -2042,8 +2102,11 @@ class TestRunGoogleAuthFailFast(unittest.TestCase):
         )
         mock_drive_client.download_pdf.side_effect = _RefreshError("expired")
 
-        with self.assertRaises(PermanentRunFailureError):
+        with self.assertRaises(PermanentRunFailureError) as cm:
             main_module.run(test_count=0, profile_name="jissen_default")
+
+        # 元の RefreshError を __cause__ に残す（main() が Google トークンの案内を出す）
+        self.assertIsInstance(cm.exception.__cause__, _RefreshError)
 
         # 1 件目で停止（3 件ぶん失敗ループしない）
         self.assertEqual(mock_drive_client.download_pdf.call_count, 1)
@@ -2052,8 +2115,8 @@ class TestRunGoogleAuthFailFast(unittest.TestCase):
         self.assertIn("中止", marker["summary"])
 
 
-class TestAttachmentMasterFallback(unittest.TestCase):
-    """メイン非依存の添付資料ルーティング（参加者マスター経由）。"""
+class TestAttachmentHistoryMain(unittest.TestCase):
+    """メインが過去の実行で処理済みの添付資料は、出力一覧の記録から出力先を引く。"""
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -2063,7 +2126,7 @@ class TestAttachmentMasterFallback(unittest.TestCase):
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
     @patch("src.discover.load_profile")
-    def test_attachment_of_past_run_main_copied_via_master(
+    def test_attachment_of_past_run_main_copied_via_output_sheet(
         self,
         mock_load_profile,
         mock_drive_client,
@@ -2074,57 +2137,499 @@ class TestAttachmentMasterFallback(unittest.TestCase):
         mock_merger,
         mock_ensure_fonts,
     ):
-        """メインが過去ラン処理済みでも、添付は マスター経由でコピーされる。
+        """メイン 256-16-0 は過去に処理済み、添付資料 256-16-1 だけが後から追加。
 
-        従来はメイン不在（case_map 無し）で警告スキップ = 恒久ロストだった。
+        出力一覧のメインの行（医院名・個人名）へコピーする。参加者マスターの
+        番号（別の番号体系）では個人を推定しない。
         """
-        from src.sheets_client import MasterRecord as _MasterRecord
         mock_load_profile.return_value = _make_profile()
-        # メイン 001-01-0 は過去ラン処理済み → 入力にはメイン PDF が残っている
         mock_sheets_client.get_processed_management_numbers.return_value = {
-            "001-01-0",
+            "256-16-0",
         }
         mock_sheets_client.get_recorded_attachment_names.return_value = set()
-        master_row = _MasterRecord(
-            management_number="001-01", clinic_name="山田歯科",
-            participant_name="田中太郎", venue="東京", email="",
-        )
-        mock_sheets_client.lookup_participant_by_management_number.return_value = (
-            master_row
-        )
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
-                {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "001-01-0【添付資料】補足.pdf"},
+                {"id": "id_main", "name": "256-16-0【B3】実践事例_医院の取り組み.pdf"},
+                {"id": "id_att", "name": "256-16-1【添付資料】補足データ.pdf"},
             ],
+        )
+        mock_sheets_client.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={"256-16-0": ("記録歯科", "甲 太郎")}, legacy={},
         )
 
         main_module.run(test_count=0, profile_name="jissen_default")
 
-        # メインは処理済みスキップ、添付だけコピーされる
+        # 記録済みスナップショットは実行開始時に 1 回だけ読む
+        mock_sheets_client.get_recorded_main_destinations.assert_called_once_with(
+            sheet_name="出力一覧",
+        )
+        mock_gen.generate_comment_with_metadata.assert_not_called()
         upload_calls = mock_drive_client.upload_pdf_to_clinic_person.call_args_list
         self.assertEqual(len(upload_calls), 1)
         kwargs = upload_calls[0].kwargs
-        self.assertEqual(kwargs["file_name"], "001-01-0【添付資料】補足.pdf")
-        self.assertEqual(kwargs["clinic_number"], "001")
-        self.assertEqual(kwargs["clinic_name"], "山田歯科")
-        self.assertEqual(kwargs["person_name"], "田中太郎")
-        # マスター由来の確定名なのでフォルダ名同期を許可
-        self.assertTrue(kwargs["clinic_name_authoritative"])
-        # 出力一覧シートに 【添付資料】 行が記録される
+        self.assertEqual(kwargs["file_name"], "256-16-1【添付資料】補足データ.pdf")
+        self.assertEqual(kwargs["clinic_number"], "256")
+        self.assertEqual(kwargs["clinic_name"], "記録歯科")
+        self.assertEqual(kwargs["person_name"], "甲 太郎")
+        # マスター未登録 → 記録の医院名（AI 抽出名かもしれない）でフォルダ名を変えない
+        self.assertFalse(kwargs["clinic_name_authoritative"])
+        mock_sheets_client.lookup_participant_by_management_number.assert_not_called()
         appended = mock_sheets_client.append_output_record.call_args.kwargs
+        self.assertEqual(appended["management_number"], "256-16-1")
         self.assertEqual(
-            appended["sample_name"], "【添付資料】001-01-0【添付資料】補足.pdf",
+            appended["sample_name"], "【添付資料】256-16-1【添付資料】補足データ.pdf",
         )
+
+    @patch("src.main.ensure_fonts")
+    @patch("src.main.pdf_merger")
+    @patch("src.main.pdf_creator")
+    @patch("src.main.pdf_reader")
+    @patch("src.main.comment_generator")
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    @patch("src.discover.load_profile")
+    def test_master_clinic_name_is_used_and_authoritative(
+        self,
+        mock_load_profile,
+        mock_drive_client,
+        mock_sheets_client,
+        mock_gen,
+        mock_reader,
+        mock_creator,
+        mock_merger,
+        mock_ensure_fonts,
+    ):
+        """医院名はマスターの標準表記を優先し、そのときだけフォルダ名の同期を許可。"""
+        mock_load_profile.return_value = _make_profile()
+        mock_sheets_client.get_processed_management_numbers.return_value = {
+            "256-16-0",
+        }
+        mock_sheets_client.get_recorded_attachment_names.return_value = set()
+        _install_run_mocks(
+            mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
+            mock_sheets_client=mock_sheets_client,
+            pdf_files=[
+                {"id": "id_att", "name": "256-16-1【添付資料】補足データ.pdf"},
+            ],
+        )
+        mock_sheets_client.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={"256-16-0": ("AI抽出歯科", "甲 太郎")}, legacy={},
+        )
+        mock_sheets_client.lookup_clinic_name.return_value = "マスター歯科"
+
+        main_module.run(test_count=0, profile_name="jissen_default")
+
+        kwargs = mock_drive_client.upload_pdf_to_clinic_person.call_args.kwargs
+        self.assertEqual(kwargs["clinic_name"], "マスター歯科")
+        self.assertTrue(kwargs["clinic_name_authoritative"])
+
+
+_RUN_PATCHES = (
+    patch("src.main.ensure_fonts"),
+    patch("src.main.pdf_merger"),
+    patch("src.main.pdf_creator"),
+    patch("src.main.pdf_reader"),
+    patch("src.main.comment_generator"),
+    patch("src.main.sheets_client"),
+    patch("src.main.drive_client"),
+    patch("src.discover.load_profile"),
+)
+
+
+class TestManagementNumberRoutingE2E(unittest.TestCase):
+    """本番のファイル名の形での通常モード e2e（管理番号の全桁読み + 添付資料の振り分け）。"""
+
+    def setUp(self):
+        mocks = [p.start() for p in _RUN_PATCHES]
+        for p in _RUN_PATCHES:
+            self.addCleanup(p.stop)
+        (
+            _fonts, self.merger, self.creator, self.reader, self.gen,
+            self.sheets, self.drive, self.load_profile,
+        ) = mocks
+        self.load_profile.return_value = _make_profile()
+        self.sheets.get_processed_management_numbers.return_value = set()
+        self.sheets.get_recorded_attachment_names.return_value = set()
+
+    def _install(self, names: list[str]) -> None:
+        _install_run_mocks(
+            self.drive, self.gen, self.reader, self.creator, self.merger,
+            mock_sheets_client=self.sheets,
+            pdf_files=[{"id": f"id_{i}", "name": n} for i, n in enumerate(names)],
+        )
+
+    def test_attachments_land_with_their_own_x0_mains(self):
+        """256-16-1 / 256-16-2 は 256-16-0 の、256-04-11-1 は 256-04-11-0 のフォルダへ。"""
+        self._install([
+            "256-16-0【B3】実践事例_医院の取り組み.pdf",
+            "256-04-11-0【B3】チーム実践_接遇改善.pdf",
+            "256-16-1【添付資料】補足データ.pdf",
+            "256-16-2【添付資料】写真.pdf",
+            "256-04-11-1【添付資料】議事録.pdf",
+        ])
+        metas = {
+            "256-16-0【B3】実践事例_医院の取り組み.pdf": ("A歯科", "甲 太郎"),
+            "256-04-11-0【B3】チーム実践_接遇改善.pdf": ("B歯科", "乙 花子"),
+        }
+
+        def _meta(pdf_text, pdf_filename, pdf_base64=None):
+            clinic, person = metas[pdf_filename]
+            return {
+                "clinic_name": clinic, "person_name": person,
+                "sample_title": "事例タイトル", "comment": "コメント本文",
+            }
+
+        self.gen.generate_comment_with_metadata.side_effect = _meta
+        # チーム事例の配布先はマスター未登録（報告者のフォルダのみ）
+        self.sheets.lookup_participant_by_management_number.return_value = None
+
+        main_module.run(test_count=0, profile_name="jissen_default")
+
+        uploads = {
+            c.kwargs["file_name"]: (
+                c.kwargs["clinic_number"], c.kwargs["clinic_name"], c.kwargs["person_name"],
+            )
+            for c in self.drive.upload_pdf_to_clinic_person.call_args_list
+            if "【添付資料】" in c.kwargs["file_name"]
+        }
+        self.assertEqual(uploads, {
+            "256-16-1【添付資料】補足データ.pdf": ("256", "A歯科", "甲 太郎"),
+            "256-16-2【添付資料】写真.pdf": ("256", "A歯科", "甲 太郎"),
+            "256-04-11-1【添付資料】議事録.pdf": ("256", "B歯科", "乙 花子"),
+        })
+        rows = [
+            (c.kwargs["management_number"], c.kwargs["source_file_name"])
+            for c in self.sheets.append_output_record.call_args_list
+        ]
+        self.assertEqual(rows, [
+            ("256-16-0", "256-16-0【B3】実践事例_医院の取り組み.pdf"),
+            ("256-04-11-0", "256-04-11-0【B3】チーム実践_接遇改善.pdf"),
+            ("256-16-1", "256-16-1【添付資料】補足データ.pdf"),
+            ("256-16-2", "256-16-2【添付資料】写真.pdf"),
+            ("256-04-11-1", "256-04-11-1【添付資料】議事録.pdf"),
+        ])
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 5件 / エラー 0件 / スキップ 0件")
+
+    def test_rerun_into_pre_fix_tab_does_not_reprocess_legacy_rows(self):
+        """修正前のタブ（256-04-03 を A=256-04-0・G 空で記録）への再実行。
+
+        旧ルールで 256-04-0 になるファイルは処理済みのまま（重複出力・二重課金
+        しない）。完全一致の 256-16-0 も処理済み。新しい 256-05-03 だけ処理する。
+        """
+        self._install([
+            "256-04-03【B3】読書_感想.pdf",
+            "256-04-08【B3】読書_感想.pdf",
+            "256-16-0【B3】実践事例_医院の取り組み.pdf",
+            "256-05-03【B3】読書_感想.pdf",
+        ])
+        self.sheets.get_processed_management_numbers.return_value = {
+            "256-04-0", "256-16-0",
+        }
+        self.sheets.get_legacy_management_numbers.return_value = {"256-04-0"}
+
+        main_module.run(test_count=0, profile_name="jissen_default")
+
+        processed_names = [
+            c.kwargs["pdf_filename"]
+            for c in self.gen.generate_comment_with_metadata.call_args_list
+        ]
+        self.assertEqual(processed_names, ["256-05-03【B3】読書_感想.pdf"])
+        rows = self.sheets.append_output_record.call_args_list
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].kwargs["management_number"], "256-05-03")
+        self.assertEqual(rows[0].kwargs["source_file_name"], "256-05-03【B3】読書_感想.pdf")
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 1件 / エラー 0件 / スキップ 3件")
+
+    def test_google_auth_error_during_attachment_copy_stops_run(self):
+        """添付資料コピー中の Google 認証切れは 1 件ずつのエラーにせず実行を止める。"""
+        import tempfile as _tf
+        from pathlib import Path as _P
+
+        from google.auth.exceptions import RefreshError as _RefreshError
+
+        self._install([
+            "256-16-0【B3】実践事例_医院の取り組み.pdf",
+            "256-16-1【添付資料】補足データ.pdf",
+            "256-16-2【添付資料】写真.pdf",
+        ])
+        self.drive.download_pdf.side_effect = [
+            b"%PDF-1.4 fake", _RefreshError("invalid_grant"),
+        ]
+        session_dir = _P(_tf.mkdtemp(prefix="test_session_auth_"))
+        real_mkdtemp = _tf.mkdtemp
+
+        def _fake(*args, **kwargs):
+            if kwargs.get("prefix") == "aicomment_outputs_":
+                return str(session_dir)
+            return real_mkdtemp(*args, **kwargs)
+
+        with patch("src.main.tempfile.mkdtemp", side_effect=_fake):
+            with self.assertRaises(PermanentRunFailureError) as ctx:
+                main_module.run(test_count=0, profile_name="jissen_default")
+
+        # Google トークンの案内を出せるよう、元の RefreshError を原因に持つ
+        self.assertIsInstance(ctx.exception.__cause__, _RefreshError)
+        # 2 件目の添付資料には進まない（同じ失敗を繰り返さない）
+        self.assertEqual(self.drive.download_pdf.call_count, 2)
+        self.assertFalse(session_dir.exists())
+        # シート上でも停止が分かる「中止」マーカー（メインのループと同じ）
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertTrue(marker.startswith("中止（残高/認証/権限エラー）"), marker)
+
+
+class TestMainImageOnlyPdfs(unittest.TestCase):
+    """文字を読み取れない PDF（スキャン画像のみ等）の扱い（通常モード）。
+
+    本文テキストが 50 文字以上ならテキストのみ（pdf_base64=None）、未満なら
+    PDF ごと AI に渡す。PDF ごと渡すにも大きすぎるものだけスキップする。
+    """
+
+    def setUp(self):
+        mocks = [p.start() for p in _RUN_PATCHES]
+        for p in _RUN_PATCHES:
+            self.addCleanup(p.stop)
+        (
+            _fonts, self.merger, self.creator, self.reader, self.gen,
+            self.sheets, self.drive, self.load_profile,
+        ) = mocks
+        self.load_profile.return_value = _make_profile()
+        self.sheets.get_processed_management_numbers.return_value = set()
+        self.sheets.get_recorded_attachment_names.return_value = set()
+        gmail_patch = patch("src.main.gmail_client")
+        gmail_patch.start()
+        self.addCleanup(gmail_patch.stop)
+
+    def test_text_pdf_scan_pdf_and_oversized_scan_pdf(self):
+        names = [
+            "256-16-0【B3】実践事例_医院の取り組み.pdf",
+            "256-17-0【B3】実践事例_スキャン提出.pdf",
+            "256-18-0【B3】実践事例_大きなスキャン.pdf",
+        ]
+        _install_run_mocks(
+            self.drive, self.gen, self.reader, self.creator, self.merger,
+            mock_sheets_client=self.sheets,
+            pdf_files=[{"id": f"id_{i}", "name": n} for i, n in enumerate(names)],
+        )
+        pdfs = {
+            "id_0": b"%PDF-1.7 text layer",
+            "id_1": b"%PDF-1.7 scan",
+            "id_2": b"%PDF-1.7 " + b"x" * 64,
+        }
+        texts = {
+            pdfs["id_0"]: (
+                "新患の方への声かけを毎日続け、予約の取りこぼしを減らす取り組みを"
+                "受付と診療室の全員で半年間続けました。"
+            ),
+            pdfs["id_1"]: "",
+            pdfs["id_2"]: " \n ",
+        }
+        self.drive.download_pdf.side_effect = lambda fid: pdfs[fid]
+        self.reader.extract_text.side_effect = lambda data: texts[data]
+        # 判定は本物の document_base64_for（モジュールは mock 化されているため委譲）
+        self.gen.document_base64_for.side_effect = (
+            comment_generator.document_base64_for
+        )
+
+        with patch.object(comment_generator, "_MAX_PDF_DOCUMENT_BYTES", 32), \
+                self.assertLogs("jissen_comment", level="INFO") as log_ctx:
+            main_module.run(test_count=0, profile_name="jissen_default")
+
+        sent = {
+            c.kwargs["pdf_filename"]: c.kwargs["pdf_base64"]
+            for c in self.gen.generate_comment_with_metadata.call_args_list
+        }
+        self.assertEqual(sent, {
+            names[0]: None,
+            names[1]: base64.standard_b64encode(pdfs["id_1"]).decode("ascii"),
+        })
+        self.assertEqual(self.sheets.append_output_record.call_count, 2)
+        messages = [r.getMessage() for r in log_ctx.records]
+        self.assertIn(
+            f"文字を読み取れない PDF のため、PDF ごと AI に渡します: {names[1]}",
+            messages,
+        )
+        skip_lines = [m for m in messages if m.startswith("テキスト抽出失敗: ")]
+        self.assertEqual(len(skip_lines), 1)
+        self.assertTrue(skip_lines[0].startswith(f"テキスト抽出失敗: {names[2]} - "))
+        self.assertIn("大きすぎます", skip_lines[0])
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 2件 / エラー 0件 / スキップ 1件")
+
+
+class TestAttachmentPreFixRows(unittest.TestCase):
+    """出力一覧の修正前の形式の行（G 列が空）からの添付資料の出力先解決（通常モード）。
+
+    修正前の行の A 列は切り詰めた番号で、別のファイルの行かもしれない。メイン（X-0）の
+    PDF がこの入力フォルダにあり、同じ短い番号になるメインが他に無く、その番号の行どうしが
+    一致するときだけ使う。
+    """
+
+    def setUp(self):
+        mocks = [p.start() for p in _RUN_PATCHES]
+        for p in _RUN_PATCHES:
+            self.addCleanup(p.stop)
+        (
+            _fonts, self.merger, self.creator, self.reader, self.gen,
+            self.sheets, self.drive, self.load_profile,
+        ) = mocks
+        self.load_profile.return_value = _make_profile()
+        self.sheets.get_recorded_attachment_names.return_value = set()
+
+    def _run(self, names, *, processed, legacy_rows):
+        """修正前のタブ（``processed`` の A 列はすべて G 空の行）への再実行。"""
+        _install_run_mocks(
+            self.drive, self.gen, self.reader, self.creator, self.merger,
+            mock_sheets_client=self.sheets,
+            pdf_files=[{"id": f"id_{i}", "name": n} for i, n in enumerate(names)],
+        )
+        self.sheets.get_processed_management_numbers.return_value = set(processed)
+        self.sheets.get_legacy_management_numbers.return_value = set(processed)
+        self.sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={}, legacy=legacy_rows,
+        )
+        with self.assertLogs("jissen_comment", level="INFO") as log_ctx:
+            main_module.run(test_count=0, profile_name="jissen_default")
+        return [r.getMessage() for r in log_ctx.records]
+
+    def _uploads(self):
+        return {
+            c.kwargs["file_name"]: (
+                c.kwargs["clinic_number"], c.kwargs["clinic_name"], c.kwargs["person_name"],
+            )
+            for c in self.drive.upload_pdf_to_clinic_person.call_args_list
+        }
+
+    def test_unique_main_in_folder_and_rows_agree_routes_there(self):
+        """メイン 256-16-0（修正前に記録済み）が入力にあり、同じ短い番号のメインが他に無く、
+        行が一致 → その出力先へ。"""
+        self._run(
+            ["256-16-0【B3】実践事例_医院の取り組み.pdf", "256-16-1【添付資料】補足データ.pdf"],
+            processed={"256-16-0"},
+            legacy_rows={"256-16-0": ("記録歯科", "甲 太郎")},
+        )
+
+        self.gen.generate_comment_with_metadata.assert_not_called()
+        self.assertEqual(self._uploads(), {
+            "256-16-1【添付資料】補足データ.pdf": ("256", "記録歯科", "甲 太郎"),
+        })
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 1件 / エラー 0件 / スキップ 1件")
+
+    def test_team_attachment_routes_to_pre_fix_row_of_its_team_main(self):
+        """チーム実践 256-04-11-0 は修正前に A=256-04-1 で記録 → 256-04-11-1 はその行へ。"""
+        self._run(
+            ["256-04-11-0【B3】チーム実践_接遇改善.pdf", "256-04-11-1【添付資料】議事録.pdf"],
+            processed={"256-04-1"},
+            legacy_rows={"256-04-1": ("B歯科", "乙 花子")},
+        )
+
+        self.gen.generate_comment_with_metadata.assert_not_called()
+        self.assertEqual(self._uploads(), {
+            "256-04-11-1【添付資料】議事録.pdf": ("256", "B歯科", "乙 花子"),
+        })
+
+    def test_main_not_in_folder_is_not_routed_to_another_files_row(self):
+        """run 139 の 260-01-1: メイン 260-01-0 は入力に無く、A=260-01-0 の行は宿題 260-01-01 の行。
+
+        その行へは送らず、添付保留（NOT_FOUND）にする。
+        """
+        messages = self._run(
+            ["260-01-01【B2】パートナー_感想.pdf", "260-01-1【添付資料】実践事例①_結果.pdf"],
+            processed={"260-01-0"},
+            legacy_rows={"260-01-0": ("A歯科", "宿題の人")},
+        )
+
+        self.drive.upload_pdf_to_clinic_person.assert_not_called()
+        self.sheets.append_output_record.assert_not_called()
+        self.assertIn(
+            "添付資料を保留（エラーではありません）: 対応するメイン実践事例"
+            "（管理番号 260-01-0）が出力一覧「出力一覧」にまだありません。"
+            "メインを同じ入力フォルダに入れて再実行すると自動でコピーされます: "
+            "260-01-1【添付資料】実践事例①_結果.pdf",
+            messages,
+        )
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 0件 / エラー 0件 / スキップ 1件 / 添付保留 1件")
+
+    def _assert_ambiguous(self, messages, main_mgmt, legacy_key, file_name):
+        self.drive.upload_pdf_to_clinic_person.assert_not_called()
+        self.sheets.append_output_record.assert_not_called()
+        self.assertIn(
+            f"添付資料を保留（エラーではありません）: メイン実践事例（管理番号 {main_mgmt}）は"
+            f"出力一覧「出力一覧」の修正前の形式の行（管理番号 {legacy_key}）で処理済み扱いに"
+            "なっていて、出力先の個人フォルダを 1 つに決められません。正しい個人フォルダへ手動で"
+            "コピーするか、README「増分処理（重複検知）」の手順でメインを再処理すると"
+            f"自動でコピーされます: {file_name}",
+            messages,
+        )
+
+    def test_homework_row_is_not_used_when_main_shares_its_short_number(self):
+        """宿題 145-01-07 が修正前に A=145-01-0 で記録され、メイン 145-01-0 は未記録。
+
+        行は 1 つで食い違いも無いが、入力に 145-01-0 と 145-01-07 があるため、その行が
+        メイン自身の行だと言えない → 宿題の人へは送らず添付保留（AMBIGUOUS）。
+        """
+        messages = self._run(
+            [
+                "145-01-0【B3】実践事例_取り組み.pdf",
+                "145-01-07【B3】医院見学_感想.pdf",
+                "145-01-1【添付資料】補足データ.pdf",
+            ],
+            processed={"145-01-0"},
+            legacy_rows={"145-01-0": ("A歯科", "宿題の人")},
+        )
+
+        self._assert_ambiguous(
+            messages, "145-01-0", "145-01-0", "145-01-1【添付資料】補足データ.pdf",
+        )
+        summary = [m for m in messages if m.startswith("成功:")][-1]
+        self.assertIn("エラー: 0件, 添付保留: 1件", summary)
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 0件 / エラー 0件 / スキップ 2件 / 添付保留 1件")
+
+    def test_team_main_sharing_short_number_with_homework_is_ambiguous(self):
+        """チーム実践 256-04-11-0 と宿題 256-04-12 はどちらも修正前は A=256-04-1 → 添付保留。"""
+        messages = self._run(
+            [
+                "256-04-11-0【B3】チーム実践_接遇改善.pdf",
+                "256-04-12【B3】読書_感想.pdf",
+                "256-04-11-1【添付資料】議事録.pdf",
+            ],
+            processed={"256-04-1"},
+            legacy_rows={"256-04-1": ("B歯科", "乙 花子")},
+        )
+
+        self._assert_ambiguous(
+            messages, "256-04-11-0", "256-04-1", "256-04-11-1【添付資料】議事録.pdf",
+        )
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 0件 / エラー 0件 / スキップ 2件 / 添付保留 1件")
+
+    def test_rows_that_disagree_leave_attachment_pending_as_ambiguous(self):
+        """メイン 145-01-0 だけが入力にあるが、A=145-01-0 の修正前の行どうしが食い違う
+        （過去に処理した宿題 145-01-07 の行もある）→ 添付保留（AMBIGUOUS）。"""
+        messages = self._run(
+            ["145-01-0【B3】実践事例_取り組み.pdf", "145-01-1【添付資料】補足データ.pdf"],
+            processed={"145-01-0"},
+            legacy_rows={"145-01-0": None},
+        )
+
+        self._assert_ambiguous(
+            messages, "145-01-0", "145-01-0", "145-01-1【添付資料】補足データ.pdf",
+        )
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 0件 / エラー 0件 / スキップ 1件 / 添付保留 1件")
 
 
 class TestTempDirCleanupOnException(unittest.TestCase):
     """未ガード区間の例外でも一時ディレクトリが掃除される（Phase 23 PR-6a）。
 
     以前は finally がドラフト作成呼び出しだけを包んでおり、メインループ後の
-    get_recorded_attachment_names（Sheets 例外が伝播し得る）などで落ちると
+    添付資料経路など per-item の try に包まれていない箇所で落ちると
     session_outputs_dir がリークしていた。
     """
 
@@ -2152,17 +2657,12 @@ class TestTempDirCleanupOnException(unittest.TestCase):
 
         mock_load_profile.return_value = _make_profile()
         mock_sheets_client.get_processed_management_numbers.return_value = set()
-        # 添付資料があると main ループ後に get_recorded_attachment_names が
-        # 呼ばれる（未ガード区間）。ここで Sheets 例外を注入する。
-        mock_sheets_client.get_recorded_attachment_names.side_effect = (
-            RuntimeError("Sheets down")
-        )
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
             mock_sheets_client=mock_sheets_client,
             pdf_files=[
                 {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-                {"id": "id_att", "name": "001-01-0【添付資料】補足.pdf"},
+                {"id": "id_att", "name": "001-01-1【添付資料】補足.pdf"},
             ],
         )
 
@@ -2175,7 +2675,11 @@ class TestTempDirCleanupOnException(unittest.TestCase):
                 return str(session_dir)
             return real_mkdtemp(*args, **kwargs)
 
-        with patch("src.main.tempfile.mkdtemp", side_effect=_fake):
+        # main ループ後の添付資料経路（per-item の try の外）で例外を注入する。
+        with patch("src.main.tempfile.mkdtemp", side_effect=_fake), patch(
+            "src.run_common.resolve_attachment_case",
+            side_effect=RuntimeError("unexpected"),
+        ):
             with self.assertRaises(RuntimeError):
                 main_module.run(test_count=0, profile_name="jissen_default")
 
@@ -2245,24 +2749,30 @@ class TestTeamCaseDistribution(unittest.TestCase):
             for c in mock_drive_client.upload_pdf_to_clinic_person.call_args_list
         }
         self.assertEqual(member_names, {"田中太郎", "佐藤花子", "鈴木一郎"})
-        # シート記録は報告者 1 行 + メンバー 2 行（報告者除外）= 計 3 行
-        self.assertEqual(mock_sheets_client.append_output_record.call_count, 3)
-        record_person_names = {
-            c.kwargs["person_name"]
-            for c in mock_sheets_client.append_output_record.call_args_list
-        }
+        # シート記録は 1 回の追記: 報告者の行 + メンバー 2 行（報告者除外。
+        # member_rows が先に書かれる）。一部の行だけ残る記録を作らない。
+        mock_sheets_client.append_output_record.assert_called_once()
+        record = mock_sheets_client.append_output_record.call_args.kwargs
+        self.assertEqual(record["management_number"], "001-01-0")
+        self.assertEqual(record["person_name"], "田中太郎")
+        self.assertEqual(record["sample_name"], "事例タイトル")
+        # G 列（元ファイル名）はメンバー行も報告者の PDF（管理番号の出どころ）
         self.assertEqual(
-            record_person_names, {"田中太郎", "佐藤花子", "鈴木一郎"},
+            record["source_file_name"], "001-01-0【α】チーム実践_接遇改善.pdf",
         )
-        # メンバー分は報告者と同じ管理番号・【チーム配布】マーカー付き
-        member_records = [
-            c.kwargs for c in mock_sheets_client.append_output_record.call_args_list
-            if c.kwargs["person_name"] != "田中太郎"
-        ]
-        self.assertEqual(len(member_records), 2)
-        for kwargs in member_records:
-            self.assertEqual(kwargs["management_number"], "001-01-0")
-            self.assertTrue(kwargs["sample_name"].startswith("【チーム配布】"))
+        # メンバー分は各メンバー自身の医院・氏名・URL、【チーム配布】マーカー付き
+        self.assertEqual(
+            sorted(
+                (r["clinic_name"], r["person_name"], r["sample_name"], r["drive_url"])
+                for r in record["member_rows"]
+            ),
+            [
+                ("佐藤歯科", "佐藤花子", "【チーム配布】事例タイトル",
+                 "https://drive.google.com/fake"),
+                ("鈴木歯科", "鈴木一郎", "【チーム配布】事例タイトル",
+                 "https://drive.google.com/fake"),
+            ],
+        )
 
         # 医院フォルダURLシートには報告者の医院 + 配布先メンバーの医院も記録
         # される（Phase 27: 配布で作られた医院フォルダの URL がどのシートにも
@@ -2344,9 +2854,13 @@ class TestTeamCaseDistribution(unittest.TestCase):
 
         main_module.run(test_count=0, profile_name="jissen_default")
 
-        # メンバー 2 行 + 報告者 1 行 = 計 3 回の append_output_record 呼び出し。
-        # いずれの時点でもアップロードは既に 3 回完了している（P-031）。
-        self.assertEqual(uploads_at_append, [3, 3, 3])
+        # メンバー 2 行 + 報告者 1 行を 1 回の append_output_record で記録。
+        # その時点でアップロードは既に 3 回完了している（P-031）。
+        self.assertEqual(uploads_at_append, [3])
+        self.assertEqual(
+            len(mock_sheets_client.append_output_record.call_args.kwargs["member_rows"]),
+            2,
+        )
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -2382,6 +2896,357 @@ class TestTeamCaseDistribution(unittest.TestCase):
             mock_drive_client.upload_pdf_to_clinic_person.call_count, 1,
         )
         mock_sheets_client.find_team_members.assert_not_called()
+
+
+# 参加者マスター（本物の照合関数で引く）。チーム実践 256-04-11-0 の報告者は 256-04。
+_WP6_MASTER = (
+    MasterRecord("256-04", "A歯科", "田中太郎", "", "tanaka@example.com", "大阪4班"),
+    MasterRecord("257-01", "B歯科", "佐藤花子", "", "", "大阪4班"),
+    MasterRecord("258-02", "C歯科", "鈴木一郎", "", "", "大阪4班"),
+    MasterRecord("256-16", "A歯科", "山田次郎", "", "", ""),
+)
+
+
+class TestReporterFolderAndDraftsOffE2E(unittest.TestCase):
+    """通常モード e2e: チーム事例の報告者のフォルダ / Gmail 下書き OFF の宛先照合。"""
+
+    TEAM = "256-04-11-0【B3】チーム実践_接遇改善.pdf"
+    REGULAR = "256-16-0【B3】実践事例_医院の取り組み.pdf"
+    ATTACHMENT = "256-16-1【添付資料】補足データ.pdf"
+
+    def setUp(self):
+        patches = (*_RUN_PATCHES, patch("src.main.gmail_client"))
+        mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        (
+            _fonts, self.merger, self.creator, self.reader, self.gen,
+            self.sheets, self.drive, self.load_profile, self.gmail,
+        ) = mocks
+        self.load_profile.return_value = _make_profile()
+        self.sheets.get_processed_management_numbers.return_value = set()
+        self.sheets.get_recorded_attachment_names.return_value = set()
+
+    def _install(self, names: list[str], person_from_ai: str) -> None:
+        _install_run_mocks(
+            self.drive, self.gen, self.reader, self.creator, self.merger,
+            mock_sheets_client=self.sheets,
+            pdf_files=[{"id": f"id_{i}", "name": n} for i, n in enumerate(names)],
+        )
+        self.gen.generate_comment_with_metadata.return_value = {
+            "clinic_name": "A歯科", "person_name": person_from_ai,
+            "sample_title": "接遇改善", "comment": "コメント本文",
+        }
+        self.sheets.read_master_records.return_value = list(_WP6_MASTER)
+        for name in (
+            "lookup_clinic_name", "lookup_participant_by_management_number",
+            "find_team_members", "lookup_email_by_clinic_and_person",
+        ):
+            getattr(self.sheets, name).side_effect = getattr(sheets_client, name)
+
+    def test_team_report_without_ai_name_goes_to_master_reporter(self):
+        """AI が報告者名を取れなくても、報告者分は unknown_person ではなくマスターの
+        報告者のフォルダへ入り、報告者 + メンバー全員に 1 部ずつ届く。"""
+        self._install([self.TEAM], person_from_ai="")
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            main_module.run(test_count=0, profile_name="jissen_default")
+
+        uploads = [
+            (c.kwargs["clinic_number"], c.kwargs["person_name"])
+            for c in self.drive.upload_pdf_to_clinic_person.call_args_list
+        ]
+        self.assertEqual(
+            uploads, [("256", "田中太郎"), ("257", "佐藤花子"), ("258", "鈴木一郎")],
+        )
+        self.merger.make_output_filename.assert_called_once_with(
+            "A歯科", "田中太郎", "接遇改善",
+        )
+        record = self.sheets.append_output_record.call_args.kwargs
+        self.assertEqual(record["person_name"], "田中太郎")
+        self.assertEqual(
+            sorted(r["person_name"] for r in record["member_rows"]),
+            ["佐藤花子", "鈴木一郎"],
+        )
+        output = "\n".join(logs.output)
+        self.assertIn("チーム事例の報告者名を参加者マスターから設定", output)
+        self.assertNotIn("報告者名を PDF 本文から特定できません", output)
+
+    @patch("src.config.ENABLE_GMAIL_DRAFTS", False)
+    def test_drafts_off_run_never_looks_up_mail(self):
+        """下書き OFF の実行では、メイン・添付資料とも宛先メールを照合しない
+        （AI の個人名がマスターに無くても、未ヒットの WARNING が出ない）。"""
+        self._install([self.REGULAR, self.ATTACHMENT], person_from_ai="甲 太郎")
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            main_module.run(test_count=0, profile_name="jissen_default")
+
+        self.assertEqual(self.drive.upload_pdf_to_clinic_person.call_count, 2)
+        self.sheets.lookup_email_by_clinic_and_person.assert_not_called()
+        self.gmail.create_draft.assert_not_called()
+        self.assertEqual(
+            [r.getMessage() for r in logs.records if r.levelno >= logging.WARNING],
+            [],
+        )
+        self.assertIn(
+            "Gmail下書きはOFF（ENABLE_GMAIL_DRAFTS=false）のため宛先 lookup・"
+            "下書き作成をスキップ",
+            [r.getMessage() for r in logs.records],
+        )
+
+
+class TestRunRidesOutSheetsOutage(unittest.TestCase):
+    """#125 の回帰: Drive へ保存した後に Sheets が一時的に止まっても、出力一覧への
+    記録を再試行して成功にする（以前はエラー計上・未記録のまま残った）。
+
+    本物の sheets_client を使い、Google の Sheets サービスだけをモックする。
+    sheets_client の時計と sleep は差し替える（実際には待たない）。
+    """
+
+    _FILE = "256-16-0【B3】実践事例_接遇改善.pdf"
+
+    def setUp(self):
+        self.now = 50_000.0
+        clock = MagicMock()
+        clock.monotonic.side_effect = lambda: self.now
+        clock.sleep.side_effect = self._advance
+        for p in (
+            patch.object(sheets_client, "time", clock),
+            patch.object(sheets_client, "SPREADSHEET_ID", "sid"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    def _service(self, append_failures: list[BaseException], seconds_each: float):
+        """出力一覧・医院シート・参加者マスターがある Sheets。values.append は
+        先頭から ``append_failures`` を送出し（1 回 ``seconds_each`` 秒）、以後は成功。
+        """
+        service = MagicMock()
+        spreadsheets = service.spreadsheets.return_value
+        spreadsheets.get.return_value.execute.return_value = {
+            "sheets": [
+                {"properties": {"title": t}}
+                for t in ("出力一覧", "出力一覧_医院", "参加者マスター")
+            ]
+        }
+        spreadsheets.values.return_value.get.return_value.execute.return_value = {}
+        failures = list(append_failures)
+
+        def _append_execute(*args, **kwargs):
+            if failures:
+                self.now += seconds_each
+                raise failures.pop(0)
+            return {}
+
+        spreadsheets.values.return_value.append.return_value.execute.side_effect = (
+            _append_execute
+        )
+        return service
+
+    def _run(self, service):
+        with patch("src.discover.load_profile", return_value=_make_profile()), \
+                patch("src.main.drive_client") as mock_drive, \
+                patch("src.main.comment_generator") as mock_gen, \
+                patch("src.main.pdf_reader") as mock_reader, \
+                patch("src.main.pdf_creator") as mock_creator, \
+                patch("src.main.pdf_merger") as mock_merger, \
+                patch("src.main.ensure_fonts"), \
+                patch("src.main.gmail_client"), \
+                patch("src.sheets_client.get_sheets_service", return_value=service):
+            _install_run_mocks(
+                mock_drive, mock_gen, mock_reader, mock_creator, mock_merger,
+                pdf_files=[{"id": "id_1", "name": self._FILE}],
+            )
+            main_module.run(test_count=0, profile_name="jissen_default")
+        return mock_drive
+
+    def _assert_recorded_without_error(self, service, mock_drive):
+        appended = [
+            c.kwargs["body"]["values"]
+            for c in service.spreadsheets.return_value.values.return_value
+            .append.call_args_list
+        ]
+        output_rows = [rows for rows in appended if rows[0][0] == "256-16-0"]
+        self.assertEqual(len(output_rows), 1)
+        self.assertEqual(output_rows[0][0][6], self._FILE)
+        marker = appended[-1][0]
+        self.assertEqual(marker[0], "完了")
+        self.assertTrue(marker[2].startswith("成功 1件 / エラー 0件"), marker[2])
+        # Drive への保存は 1 回だけ（記録のためにやり直していない）
+        self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 1)
+
+    def test_http_409_once_is_retried_and_item_succeeds(self):
+        """#125 の 2 件目: HttpError 409（ABORTED）は以前は再試行されなかった。"""
+        service = self._service([_http_error(409)], seconds_each=0.5)
+
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            mock_drive = self._run(service)
+
+        self._assert_recorded_without_error(service, mock_drive)
+        joined = "\n".join(logs.output)
+        self.assertIn("Sheets API 一過性エラー（1回目", joined)
+        self.assertIn("HttpError 409", joined)
+        self.assertIn("Sheets API 再試行で回復", joined)
+        self.assertNotIn("処理エラー", joined)
+
+    def test_timeout_storm_shorter_than_budget_is_ridden_out(self):
+        """#125 の 1 件目: 60 秒のタイムアウトが約 10〜13 分続いた後に回復 → 記録できる。"""
+        storm = [TimeoutError("The read operation timed out")] * 8
+        service = self._service(storm, seconds_each=60.0)
+
+        with self.assertLogs("jissen_comment", level="WARNING") as logs:
+            mock_drive = self._run(service)
+
+        self._assert_recorded_without_error(service, mock_drive)
+        retries = [line for line in logs.output if "Sheets API 一過性エラー（" in line]
+        self.assertEqual(len(retries), 8)
+        self.assertIn("TimeoutError", retries[-1])
+        self.assertGreaterEqual(self.now - 50_000.0, 8 * 60)
+        self.assertLess(self.now - 50_000.0, sheets_client._SHEETS_WRITE_RETRY_BUDGET_S)
+
+
+def _http_error(status: int) -> HttpError:
+    return HttpError(
+        httplib2.Response({"status": status}),
+        b'{"error": {"code": %d, "status": "ABORTED"}}' % status,
+    )
+
+
+class TestMainReportsStopReasons(unittest.TestCase):
+    """``main()`` が停止理由を GitHub の実行画面（アノテーション + サマリー）に出す。"""
+
+    def _run_main(self, side_effect, tmp_dir: str):
+        summary = os.path.join(tmp_dir, "summary.md")
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": summary}
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", ["main.py", "--target-folder", "x"]), \
+             patch.object(main_module, "run", side_effect=side_effect), \
+             patch.dict(os.environ, env), \
+             contextlib.redirect_stdout(stdout):
+            try:
+                main_module.main()
+            except BaseException as e:  # noqa: BLE001 — 終了の仕方そのものを検証する
+                raised: BaseException | None = e
+            else:
+                raised = None
+        summary_text = ""
+        if os.path.exists(summary):
+            with open(summary, encoding="utf-8") as f:
+                summary_text = f.read()
+        return raised, stdout.getvalue(), summary_text
+
+    def test_operator_error_exits_1_with_annotation_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raised, out, summary = self._run_main(
+                OperatorInputError("target_folder「x」が見つかりません。\n- a\n- b"), tmp,
+            )
+        self.assertIsInstance(raised, SystemExit)
+        self.assertEqual(raised.code, 1)
+        self.assertTrue(raised.__suppress_context__)
+        self.assertIn("::error title=実行を中止しました", out)
+        self.assertIn("見つかりません。%0A- a%0A- b", out)
+        self.assertIn("### 実行を中止しました（入力・設定の確認が必要です）", summary)
+        self.assertIn("見つかりません。  \n- a  \n- b", summary)
+
+    def test_unexpected_error_is_reraised_without_its_text_in_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raised, out, summary = self._run_main(
+                KeyError("secret-detail-https://example.com/x"), tmp,
+            )
+        self.assertIsInstance(raised, KeyError)
+        self.assertIn("::error title=想定外のエラーで停止しました", out)
+        self.assertIn("KeyError（詳細はジョブログの Traceback", summary)
+        self.assertNotIn("secret-detail", summary)
+
+    def test_usage_error_still_exits_2(self):
+        with patch.object(
+            sys, "argv", ["main.py", "--profile", "a", "--target-folder", "b"],
+        ), patch.object(main_module, "run") as mock_run, \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                main_module.main()
+        self.assertEqual(cm.exception.code, 2)
+        mock_run.assert_not_called()
+
+
+class TestRunPreflightStops(unittest.TestCase):
+    """入口での停止: API キー未設定 / 入力フォルダに PDF が 0 件。"""
+
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    @patch("src.discover.resolve_context")
+    @patch("src.main.ensure_fonts")
+    def test_missing_api_key_stops_before_any_drive_or_sheets_call(
+        self, mock_ensure_fonts, mock_resolve_context, mock_drive_client,
+        mock_sheets_client,
+    ):
+        with patch("src.config.ANTHROPIC_API_KEY", ""):
+            with self.assertRaises(OperatorInputError) as cm:
+                main_module.run(test_count=0, target_folder="新人育成塾")
+        self.assertIn("ANTHROPIC_API_KEY", str(cm.exception))
+        mock_resolve_context.assert_not_called()
+        mock_drive_client.list_pdfs.assert_not_called()
+        self.assertEqual(mock_sheets_client.mock_calls, [])
+
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    @patch("src.discover.resolve_context")
+    @patch("src.main.ensure_fonts")
+    def test_list_mode_does_not_need_api_key(
+        self, mock_ensure_fonts, mock_resolve_context, mock_drive_client,
+        mock_sheets_client,
+    ):
+        with patch("src.config.ANTHROPIC_API_KEY", ""), \
+             patch("src.config.DRIVE_INPUT_ROOT", "root"), \
+             patch("src.discover.list_target_folder_names", return_value=["a"]):
+            main_module.run(target_folder="__list__")
+
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    @patch("src.discover.resolve_context")
+    @patch("src.main.ensure_fonts")
+    def test_empty_input_folder_warns_and_writes_nothing(
+        self, mock_ensure_fonts, mock_resolve_context, mock_drive_client,
+        mock_sheets_client,
+    ):
+        """#143/#144: PDF 0 件 → 警告して正常終了。完了マーカー・シートタブは作らない。"""
+        mock_resolve_context.return_value = DiscoveredContext(
+            target_folder_name="2026新人スタッフ育成塾第3回",
+            input_folder_id="in_id",
+            output_folder_id="out_id",
+            output_sheet_name="2026新人スタッフ育成塾第3回",
+            master_sheet_name="参加者マスター(新人スタッフ育成塾)",
+        )
+        mock_drive_client.list_pdfs.return_value = []
+        stdout = io.StringIO()
+        with patch("src.config.DRIVE_INPUT_ROOT", "ir"), \
+             patch("src.config.DRIVE_OUTPUT_ROOT", "or"), \
+             patch("src.config.SPREADSHEET_ID", "sid"), \
+             patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             contextlib.redirect_stdout(stdout):
+            main_module.run(test_count=0, target_folder="2026新人スタッフ育成塾第3回")
+
+        self.assertIn(
+            "::warning title=入力フォルダに PDF がありません::入力フォルダ"
+            "「2026新人スタッフ育成塾第3回」に PDF が 0 件でした。",
+            stdout.getvalue(),
+        )
+        mock_sheets_client.append_completion_marker.assert_not_called()
+        mock_sheets_client.append_output_record.assert_not_called()
+        mock_sheets_client.read_master_records.assert_not_called()
+
+
+
+class TestListModeKeyword(unittest.TestCase):
+
+    @patch("src.main.discover.handle_list_mode")
+    def test_quoted_list_keyword_runs_list_mode(self, mock_list):
+        """入力欄の説明どおり引用符付きで "__list__" と入れても一覧モードになる。"""
+        main_module.run(target_folder=' "__list__" ')
+        mock_list.assert_called_once()
 
 
 if __name__ == "__main__":

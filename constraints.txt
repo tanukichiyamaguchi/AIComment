@@ -1,0 +1,64 @@
+# 依存ロック: CI で検証済みの全パッケージの正確なバージョン（手で編集しない）。
+# requirements*.txt = 許容範囲、このファイル = 実際に入るバージョン。requirements.txt 先頭の
+# -c constraints.txt により、本番（generate_comments.yml）・CI・README の pip install はすべてこのとおりに入る。
+# 生成: CPython 3.11 の新しい環境に requirements-dev.txt を入れて全テスト + mypy が通った状態を
+# `python -m scripts.constraints_lock write`（pip freeze 相当を名前正規化・ソート）で書き出したもの。
+# 更新: Actions で「CI」を手動実行（月 1 回は自動）→ deps-refresh ジョブの成果物 constraints-candidate で
+# このファイルを置き換えて PR にする（README「セットアップ」参照）。
+
+annotated-types==0.8.0
+anthropic==0.125.0
+anyio==4.16.0
+ast-serialize==0.13.1
+certifi==2026.10.23
+cffi==2.1.1
+charset-normalizer==3.5.2
+cryptography==50.0.2
+distro==1.9.0
+docstring-parser==0.18.0
+google-api-core==2.44.0
+google-api-python-client==2.202.0
+google-auth==2.62.2
+google-auth-httplib2==0.4.4
+google-auth-oauthlib==1.5.0
+googleapis-common-protos==1.76.0
+h11==0.16.0
+httpcore==1.0.9
+httplib2==0.32.1
+httpx==0.28.1
+idna==3.20
+iniconfig==2.3.1
+jiter==0.19.0
+librt==0.17.0
+mypy==2.5.0
+mypy-extensions==1.2.0
+oauthlib==4.0.1
+opentelemetry-api==1.45.2
+packaging==26.4
+pathspec==1.1.1
+pdfminer-six==20260107
+pdfplumber==0.11.10
+pillow==13.0.0
+pluggy==1.7.0
+proto-plus==1.29.0
+protobuf==7.36.2
+pyasn1==0.6.5
+pyasn1-modules==0.4.2
+pycparser==3.12
+pydantic==2.14.3
+pydantic-core==2.50.4
+pygments==2.21.0
+pyparsing==3.3.3
+pypdf==7.0.1
+pypdfium2==5.15.2
+pytest==9.2.0
+pyyaml==6.0.3
+reportlab==5.1.0
+requests==2.34.2
+requests-oauthlib==2.0.0
+sniffio==1.3.1
+types-requests==2.33.0.20261030
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uritemplate==4.2.0
+urllib3==2.8.0
