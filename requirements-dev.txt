@@ -1,8 +1,10 @@
-# 本番依存関係を含む
+# 本番依存関係を含む（requirements.txt 先頭の -c constraints.txt により開発ツールもロックどおりに入る）
 -r requirements.txt
 
 # テストツール
 pytest
+# tests/test_dependency_lock.py がバージョン範囲の判定に直接使う
+packaging
 
 # 型チェック
 mypy

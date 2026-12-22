@@ -1,3 +1,10 @@
+# 本番依存関係。このファイル = 許容するバージョン範囲。
+# 実際にインストールされるバージョンは constraints.txt（CI で検証済みの完全固定ロック）で決まる。
+# 下の -c 行により、このファイルを使うインストール（本番ワークフロー・CI・requirements-dev.txt
+# 経由・README の手順）はすべて自動でロックに従う。範囲を変えたらロックも更新すること
+# （README「セットアップ」参照）。
+-c constraints.txt
+
 # AI Comment Generation
 # 上限ピン: anthropic 1.x は messages.create() から temperature 引数を削除して
 # おり（httpx2 移行も伴う破壊的変更）、通常モード（src.main）の同期呼び出しが

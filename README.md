@@ -12,6 +12,9 @@
 pip install -r requirements.txt
 ```
 
+インストールされるバージョンは `constraints.txt`（CI で検証済みの完全固定ロック）で決まります。`requirements.txt` 先頭の `-c constraints.txt` により、上のコマンドでも本番ワークフローでも CI でも自動で適用されます。
+更新するときは Actions タブで「CI」ワークフローを手動実行（Run workflow）し、成果物 `constraints-candidate` の中身で `constraints.txt` を置き換えて PR にします（月 1 回の自動実行でも作られます）。
+
 ### 2. 環境変数 / Secrets
 
 | 変数名 | 内容 | 必須 |
@@ -531,7 +534,7 @@ python -m src.batch_main --batch-id msgbatch_xxx --step results
 │   ├── sheets_client.py      # Google Sheets API（出力一覧シート追記 + 参加者マスター読み取り）
 │   └── gmail_client.py       # Gmail API（コメント付き PDF を添付した下書きを作成）
 ├── profiles/                 # プロファイル YAML（document_type × period の組み合わせ）
-├── scripts/                  # 運用チェックスクリプト（PDF triage / 冪等性監査 / 出力検証 / OAuth トークン生成）
+├── scripts/                  # 運用チェックスクリプト（PDF triage / 冪等性監査 / 出力検証 / OAuth トークン生成 / 依存ロック検査）
 ├── tests/                    # テストコード
 ├── notebooks/                # Google Colabノートブック
 ├── assets/                   # フォント・画像

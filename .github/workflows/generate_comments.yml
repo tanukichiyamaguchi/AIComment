@@ -59,18 +59,19 @@ jobs:
     timeout-minutes: 360  # 6時間
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Google Cloud 認証（Workload Identity 連携）
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
+      # requirements.txt 先頭の -c constraints.txt により、CI で検証済みの固定バージョンだけが入る
       - name: Install dependencies
         run: pip install -r requirements.txt
 
@@ -164,9 +165,9 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          # run_attempt を含める: upload-artifact@v4 は同名 artifact の再アップ
+          # run_attempt を含める: upload-artifact（v4 以降）は同名 artifact の再アップ
           # ロードを 409 で拒否するため、Re-run 時に batch_id.txt 含む logs/ の
           # 保全が失敗しないようにする。
           name: execution-logs-attempt-${{ github.run_attempt }}

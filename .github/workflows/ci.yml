@@ -1,4 +1,6 @@
 # CI パイプライン - プッシュとプルリクエストで自動テスト・リントを実行
+# 月 1 回（schedule）と手動実行（workflow_dispatch）では、テストに加えて deps-refresh ジョブが
+# 依存ロックの更新候補（成果物 constraints-candidate）を作る。
 name: CI
 
 on:
@@ -6,22 +8,41 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # 毎月 1 日 01:23 UTC: ランナーイメージの変化の検知（テスト）+ ロック更新候補の作成
+  schedule:
+    - cron: '23 1 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   # Python テスト - pytest でユニットテストを実行
   python-tests:
     name: Python テスト
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
 
       - name: 依存関係のインストール
         run: pip install -r requirements.txt -r requirements-dev.txt
+
+      # 入ったパッケージが constraints.txt と完全に一致するか（ロック外のパッケージ・
+      # 違うバージョン・どこからも使われない古いピンがあれば失敗）。
+      - name: ロック整合性チェック
+        run: |
+          pip check
+          python -m scripts.constraints_lock check
 
       - name: テスト実行
         run: python -m pytest tests/ -v
@@ -30,16 +51,61 @@ jobs:
   python-lint:
     name: Python 型チェック
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
 
       - name: 依存関係のインストール
         run: pip install -r requirements.txt -r requirements-dev.txt
 
       - name: mypy 型チェック実行
         run: python -m mypy src/ --ignore-missing-imports
+
+  # 依存ロック更新候補 - 月次 / 手動実行のときだけ。ピンを外して範囲内の最新版
+  # （anthropic は requirements.txt の上限どおり <1.0）を入れ、テスト + 型チェックが
+  # 通ったロックを成果物 constraints-candidate として残す。リポジトリには書き込まない
+  # （push も PR 作成もしない）。採用は人が constraints.txt を置き換えて PR で行う。
+  deps-refresh:
+    name: 依存ロック更新候補の作成
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: ピンを外して範囲内の最新版をインストール
+        run: |
+          python -m scripts.constraints_lock clear
+          pip install -r requirements.txt -r requirements-dev.txt
+          pip check
+
+      - name: 候補ロックの書き出し
+        run: |
+          python -m scripts.constraints_lock write
+          cat constraints.txt
+
+      - name: テスト実行
+        run: python -m pytest tests/ -q
+
+      - name: mypy 型チェック実行
+        run: python -m mypy src/ --ignore-missing-imports
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: constraints-candidate
+          path: constraints.txt
+          # 「Re-run all jobs」でも同名 artifact の 409 で落ちないよう上書きする
+          overwrite: true
