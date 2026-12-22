@@ -1670,44 +1670,106 @@ class TestAppendCompletionMarker(unittest.TestCase):
 
 
 class TestListMasterSheetTabs(unittest.TestCase):
-    """``list_master_sheet_tabs``: ``参加者マスター(...)`` 形式のタブ名を列挙。"""
+    """``list_master_sheet_tabs``: ``参加者マスター(...)`` 形式のタブと件数を列挙。
 
-    def _service_with_titles(self, titles: list[str]) -> MagicMock:
+    target_folder モードの事前チェック用。読み取り専用で、件数は
+    ``read_master_records`` と同じ規則（A 列か B 列が空白以外の行）で数える。
+    """
+
+    def _service(
+        self,
+        titles: list[str],
+        value_ranges: list[dict] | None = None,
+    ) -> MagicMock:
         service = MagicMock()
         service.spreadsheets.return_value.get.return_value.execute.return_value = {
             "sheets": [
                 {"properties": {"title": t}} for t in titles
             ]
         }
+        service.spreadsheets.return_value.values.return_value.batchGet\
+            .return_value.execute.return_value = {"valueRanges": value_ranges or []}
         return service
 
     @patch("src.sheets_client.get_sheets_service")
-    def test_returns_only_master_format_tabs(self, mock_get_service):
-        mock_get_service.return_value = self._service_with_titles([
-            "シート1",
-            "出力一覧",
-            "参加者マスター(新人育成塾)",
-            "参加者マスター(経営塾ベーシック)",
-            "参加者マスター",  # 括弧なし → 除外
-            "メールアドレス一覧",
-        ])
+    def test_returns_only_master_format_tabs_with_counts(self, mock_get_service):
+        mock_get_service.return_value = self._service(
+            [
+                "シート1",
+                "出力一覧",
+                "参加者マスター(新人育成塾)",
+                "参加者マスター(経営塾ベーシック)",
+                "参加者マスター",  # 括弧なし → 除外
+                "メールアドレス一覧",
+            ],
+            [
+                {"values": [["101-01", "三浦歯科医院"], ["101-02", "三浦歯科医院"]]},
+                {"values": [["300-01", "山本歯科"]]},
+            ],
+        )
         result = sheets_client.list_master_sheet_tabs("ssid")
         self.assertEqual(
-            sorted(result),
-            sorted(["参加者マスター(新人育成塾)", "参加者マスター(経営塾ベーシック)"]),
+            result,
+            {"参加者マスター(新人育成塾)": 2, "参加者マスター(経営塾ベーシック)": 1},
         )
 
     @patch("src.sheets_client.get_sheets_service")
-    def test_returns_empty_when_no_master_tabs(self, mock_get_service):
-        mock_get_service.return_value = self._service_with_titles([
-            "シート1", "出力一覧",
-        ])
-        self.assertEqual(sheets_client.list_master_sheet_tabs("ssid"), [])
+    def test_reads_all_tabs_with_one_quoted_batch_get(self, mock_get_service):
+        """件数は values().batchGet 1 回で取得。タブ名は単一引用符で囲む（' は ''）。"""
+        service = self._service(
+            ["参加者マスター(新人育成塾)", "参加者マスター(O'Brien塾)"],
+            [{}, {}],
+        )
+        mock_get_service.return_value = service
+        sheets_client.list_master_sheet_tabs("ssid")
+        batch_get = service.spreadsheets.return_value.values.return_value.batchGet
+        batch_get.assert_called_once()
+        self.assertEqual(batch_get.call_args.kwargs["spreadsheetId"], "ssid")
+        self.assertEqual(
+            batch_get.call_args.kwargs["ranges"],
+            ["'参加者マスター(新人育成塾)'!A2:B", "'参加者マスター(O''Brien塾)'!A2:B"],
+        )
+        self.assertEqual(
+            batch_get.return_value.execute.call_args.kwargs["num_retries"], 5,
+        )
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_header_only_and_blank_rows_count_as_zero(self, mock_get_service):
+        mock_get_service.return_value = self._service(
+            ["参加者マスター(スパスタ)", "参加者マスター(新人育成塾)"],
+            [
+                {"range": "'参加者マスター(スパスタ)'!A2:B1000"},  # ヘッダーのみ
+                {"values": [[], ["", " "], ["  ", ""], ["101-01"], ["", "三浦歯科"]]},
+            ],
+        )
+        result = sheets_client.list_master_sheet_tabs("ssid")
+        self.assertEqual(
+            result, {"参加者マスター(スパスタ)": 0, "参加者マスター(新人育成塾)": 2},
+        )
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_is_read_only(self, mock_get_service):
+        """タブの作成・ヘッダー書き込み・追記を一切しない。"""
+        service = self._service(["参加者マスター(新人育成塾)"], [{}])
+        mock_get_service.return_value = service
+        sheets_client.list_master_sheet_tabs("ssid")
+        service.spreadsheets.return_value.batchUpdate.assert_not_called()
+        values = service.spreadsheets.return_value.values.return_value
+        values.update.assert_not_called()
+        values.append.assert_not_called()
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_returns_empty_without_batch_get_when_no_master_tabs(self, mock_get_service):
+        service = self._service(["シート1", "出力一覧"])
+        mock_get_service.return_value = service
+        self.assertEqual(sheets_client.list_master_sheet_tabs("ssid"), {})
+        service.spreadsheets.return_value.values.return_value.batchGet\
+            .assert_not_called()
 
     @patch("src.sheets_client.get_sheets_service")
     def test_uses_num_retries_on_metadata_call(self, mock_get_service):
         """Sheets metadata 取得も他の API 同様に一過性エラーをリトライする。"""
-        service = self._service_with_titles([])
+        service = self._service([])
         mock_get_service.return_value = service
         sheets_client.list_master_sheet_tabs("ssid")
         execute_call = service.spreadsheets.return_value.get.return_value.execute
@@ -1718,6 +1780,84 @@ class TestListMasterSheetTabs(unittest.TestCase):
         with patch("src.sheets_client.SPREADSHEET_ID", ""):
             with self.assertRaises(ValueError):
                 sheets_client.list_master_sheet_tabs()
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_count_matches_read_master_records(self, mock_get_service):
+        """件数は read_master_records が読むレコード数と一致する（判定規則の共有）。"""
+        rows = [
+            ["101-01", "三浦歯科医院", "白川 蓮", "東京", "ren@example.com"],
+            ["", "", "", "", ""],          # 空行
+            ["", "", "名前だけ", "", ""],  # 管理番号・医院名とも空 → 対象外
+            ["102-01", "", "", "", ""],   # 管理番号のみ
+            ["", "山本歯科", "", "", ""],  # 医院名のみ
+            [" ", "\u3000", "", "", ""],  # 空白だけ
+            [],
+        ]
+        tab = "参加者マスター(新人育成塾)"
+        service = self._service(
+            [tab], [{"values": [r[:2] for r in rows]}],
+        )
+        service.spreadsheets.return_value.values.return_value.get.return_value\
+            .execute.return_value = {
+                "values": [
+                    ["管理番号", "医院名", "参加者名", "申し込み会場", "メールアドレス", "所属チーム"],
+                    *[list(r) for r in rows],
+                ]
+            }
+        mock_get_service.return_value = service
+
+        counts = sheets_client.list_master_sheet_tabs("ssid")
+        records = sheets_client.read_master_records(
+            spreadsheet_id="ssid", sheet_name=tab, create_if_missing=False,
+        )
+        self.assertEqual(counts[tab], len(records))
+        self.assertEqual(len(records), 3)
+
+
+class TestReadMasterRecordsWithoutCreate(unittest.TestCase):
+    """``read_master_records(create_if_missing=False)``（target_folder モード）。
+
+    タブを自動作成しない（空タブが後の名寄せで誤って選ばれる F1 の連鎖を断つ）。
+    """
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_missing_tab_returns_empty_with_warning_and_never_writes(
+        self, mock_get_service,
+    ):
+        service = _build_master_sheet_service(["出力一覧"], None)
+        mock_get_service.return_value = service
+        with self.assertLogs("jissen_comment", level="WARNING") as cm:
+            records = sheets_client.read_master_records(
+                spreadsheet_id="sid", sheet_name="参加者マスター(新人育成塾)",
+                create_if_missing=False,
+            )
+        self.assertEqual(records, [])
+        self.assertTrue(any("参加者マスター(新人育成塾)" in m for m in cm.output))
+        service.spreadsheets.return_value.batchUpdate.assert_not_called()
+        values = service.spreadsheets.return_value.values.return_value
+        values.update.assert_not_called()
+        values.get.assert_not_called()
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_existing_tab_is_read_without_header_check_or_write(self, mock_get_service):
+        service = _build_master_sheet_service(
+            ["参加者マスター(新人育成塾)"],
+            [
+                ["管理番号", "医院名", "参加者名", "申し込み会場", "メールアドレス", "所属チーム"],
+                ["256-04-01", "三浦歯科医院", "白川 蓮", "東京会場", "ren@example.com"],
+            ],
+        )
+        mock_get_service.return_value = service
+        records = sheets_client.read_master_records(
+            spreadsheet_id="sid", sheet_name="参加者マスター(新人育成塾)",
+            create_if_missing=False,
+        )
+        self.assertEqual([r.management_number for r in records], ["256-04-01"])
+        service.spreadsheets.return_value.batchUpdate.assert_not_called()
+        values = service.spreadsheets.return_value.values.return_value
+        values.update.assert_not_called()
+        # values.get はデータ範囲の 1 回だけ（ヘッダー確認の読み取りもしない）
+        self.assertEqual(values.get.call_count, 1)
 
 
 class TestBatchStateRecords(unittest.TestCase):

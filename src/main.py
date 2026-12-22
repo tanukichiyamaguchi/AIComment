@@ -97,6 +97,10 @@ def run(
         discover.handle_list_mode(logger)
         return
 
+    # API キー未設定は PDF ごとのループ内だと 1 件ずつのエラーとして握られる
+    # ため、Drive/Sheets に触れる前に停止する。
+    run_common.require_anthropic_api_key()
+
     cfg = discover.resolve_run_config(profile_name, target_folder)
     logger.info(cfg.display_name)
 
@@ -105,6 +109,11 @@ def run(
     logger.info("Step 1: PDF一覧取得")
     pdf_files = drive_client.list_pdfs(folder_id=cfg.input_folder_id)
     logger.info(f"PDF一覧: {len(pdf_files)}件")
+    if not pdf_files:
+        # 入力フォルダが空: 警告を出して正常終了。完了マーカーやシートタブは
+        # 作らない（「成功 0 件」の緑ランで空フォルダが見過ごされるのを防ぐ）。
+        run_common.report_no_input_pdfs(cfg.input_folder_name, logger)
+        return
 
     stats = {
         "success": 0,
@@ -142,26 +151,21 @@ def run(
 
     # 参加者マスターシートをループ開始前に 1 回だけ読み込む。医院名の標準化
     # （フォルダ命名・各種シート列）と Gmail 下書きの TO ルックアップを兼ねる
-    # スナップショット。シート未作成なら自動作成（ヘッダーのみ）+ 空リストを
-    # 返す。メイン経路と添付資料経路で共有する（毎回読まない）。
+    # スナップショット。プロファイルモードはシート未作成なら自動作成（ヘッダー
+    # のみ）+ 空リスト。target_folder モード（``master_sheet_strict=True``）は
+    # 作成しない（空タブが後の名寄せで誤って選ばれる事故を防ぐ）。メイン経路と
+    # 添付資料経路で共有する（毎回読まない）。
     master_records: list[MasterRecord] = sheets_client.read_master_records(
         sheet_name=cfg.master_sheet_name,
+        create_if_missing=not cfg.master_sheet_strict,
     )
-    # target_folder モード（``master_sheet_strict=True``）でタブ不在 / 0 件なら
-    # PDF 処理ループに入る前に HARD FAIL（``MasterSheetEmptyError``）。
-    # 「中止」マーカーを追記して GHA を非ゼロ終了させる。
-    try:
-        run_common.require_non_empty_master(
-            master_records, cfg.master_sheet_name,
-            cfg.master_sheet_strict, logger,
-        )
-    except run_common.MasterSheetEmptyError as e:
-        run_common.append_completion_marker_safe(
-            sheets_client, cfg.output_sheet_name,
-            f"中止（参加者マスタータブ未準備: '{cfg.master_sheet_name}'）",
-            logger,
-        )
-        raise
+    # target_folder モードのタブ有無・件数は resolve_run_config の事前チェックで
+    # 確認済み。ここで空なのは実行中に削除 / 空にされた場合だけ（PDF 処理
+    # ループに入る前に停止。マーカー等は書かず、main() が理由を表示する）。
+    run_common.require_non_empty_master(
+        master_records, cfg.master_sheet_name,
+        cfg.master_sheet_strict, logger,
+    )
 
     targets, skip_no_number, skip_processed = run_common.select_new_targets(
         main_files, processed, logger,
@@ -441,6 +445,9 @@ def run(
                     f"Google 認証エラー（OAuth トークン失効の可能性）: {e}。"
                     f"GOOGLE_OAUTH_TOKEN_JSON を再発行して再実行してください。"
                 )
+                # 元の RefreshError を残す（main() の停止理由表示が Anthropic
+                # ではなく Google トークンの案内を出せるように）。
+                run_halted.__cause__ = e
                 logger.error(str(run_halted))
                 break
 
@@ -631,12 +638,15 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
-    run(
-        test_count=args.test_count,
-        profile_name=args.profile,
-        target_folder=args.target_folder,
-        max_runtime_minutes=args.max_runtime_minutes,
-    )
+    # 停止理由（入力ミス・設定漏れ・残高/認証エラー）を GitHub の実行画面に
+    # 表示する。argparse の使い方エラー（終了コード 2）はこの外側のまま。
+    with run_common.fatal_errors_reported():
+        run(
+            test_count=args.test_count,
+            profile_name=args.profile,
+            target_folder=args.target_folder,
+            max_runtime_minutes=args.max_runtime_minutes,
+        )
 
 
 if __name__ == "__main__":

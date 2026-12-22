@@ -5,14 +5,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 from src import main as main_module
 from src.comment_generator import PermanentRunFailureError
 from src.discover import DiscoveredContext
+from src.errors import OperatorInputError
 from src.profile import ProfileConfig
 
 
@@ -1401,10 +1405,12 @@ class TestRunListMode(unittest.TestCase):
         mock_sheets_client,
         mock_drive_client,
     ):
-        """DRIVE_INPUT_ROOT が空なら early return（クラッシュしない）。"""
+        """DRIVE_INPUT_ROOT が空なら OperatorInputError（緑の空振りで終わらせない）。"""
         with patch("src.config.DRIVE_INPUT_ROOT", ""):
-            main_module.run(target_folder="__list__")
+            with self.assertRaises(OperatorInputError) as cm:
+                main_module.run(target_folder="__list__")
 
+        self.assertIn("DRIVE_INPUT_ROOT", str(cm.exception))
         mock_list_names.assert_not_called()
         mock_drive_client.list_pdfs.assert_not_called()
 
@@ -1440,6 +1446,7 @@ class TestRunUsesTargetFolder(unittest.TestCase):
             input_folder_id="auto_input_id",
             output_folder_id="auto_output_id",
             output_sheet_name="2024_Q1_実践事例",
+            master_sheet_name="参加者マスター(2024_Q1_実践事例)",
         )
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
@@ -1483,6 +1490,12 @@ class TestRunUsesTargetFolder(unittest.TestCase):
         self.assertEqual(sheets_kwargs["sheet_name"], "2024_Q1_実践事例")
         self.assertEqual(sheets_kwargs["management_number"], "007-08-9")
 
+        # target_folder モードは事前チェック済みのタブを読むだけ（自動作成しない）
+        mock_sheets_client.read_master_records.assert_called_once_with(
+            sheet_name="参加者マスター(2024_Q1_実践事例)",
+            create_if_missing=False,
+        )
+
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
     @patch("src.discover.load_profile")
@@ -1502,6 +1515,7 @@ class TestRunUsesTargetFolder(unittest.TestCase):
             input_folder_id="x_in",
             output_folder_id="x_out",
             output_sheet_name="x",
+            master_sheet_name="参加者マスター(x)",
         )
         mock_drive_client.list_pdfs.return_value = []
 
@@ -1808,7 +1822,7 @@ class TestRunHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
     @patch("src.discover.resolve_context")
-    def test_target_folder_mode_halts_when_master_is_empty(
+    def test_target_folder_mode_halts_when_master_emptied_mid_run(
         self,
         mock_resolve_context,
         mock_drive_client,
@@ -1819,6 +1833,8 @@ class TestRunHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
         mock_merger,
         mock_ensure_fonts,
     ):
+        """事前チェック後にタブが空にされた → ループ前に停止。マーカーは書かない
+        （停止理由は main() が GitHub の実行画面に表示する）。"""
         from src.discover import DiscoveredContext
         from src.run_common import MasterSheetEmptyError
         import src.main as main_module
@@ -1828,37 +1844,35 @@ class TestRunHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
             input_folder_id="auto_in",
             output_folder_id="auto_out",
             output_sheet_name="新人育成塾",
+            master_sheet_name="参加者マスター(新人育成塾)",
         )
         _install_run_mocks(
             mock_drive_client, mock_gen, mock_reader, mock_creator, mock_merger,
             mock_sheets_client=mock_sheets_client,
-            pdf_files=[{"id": "id_1", "name": "007-08-9実践事例.pdf"}],
+            pdf_files=[{"id": "id_1", "name": "256-04-03【B3】読書_感想.pdf"}],
         )
-        # マスターは空（タブ未準備の状態を模擬）
+        # 実行中に空になった状態を模擬
         mock_sheets_client.read_master_records.return_value = []
 
         with patch("src.config.DRIVE_INPUT_ROOT", "input_root"), \
              patch("src.config.DRIVE_OUTPUT_ROOT", "output_root"), \
              patch("src.config.SPREADSHEET_ID", "sheet_xxx"):
-            with self.assertRaises(MasterSheetEmptyError):
+            with self.assertRaises(MasterSheetEmptyError) as cm:
                 main_module.run(test_count=0, target_folder="新人育成塾")
 
+        self.assertIn("参加者マスター(新人育成塾)", str(cm.exception))
+        self.assertIn("同じ target_folder で再実行", str(cm.exception))
         # PDF download も Claude 呼び出しも append_output_record も
         # 一度も起きない（ループ前に止まる）
         mock_drive_client.download_pdf.assert_not_called()
         mock_gen.generate_comment_with_metadata.assert_not_called()
         mock_sheets_client.append_output_record.assert_not_called()
-        # 「中止」マーカーを 1 行追記（fail-soft、運用者が気づけるように）
-        marker_calls = [
-            c for c in mock_sheets_client.append_output_record.mock_calls
-        ]
-        # append_completion_marker_safe が内部で別 API を叩く実装の可能性に
-        # 備えて、HARD FAIL ログそのものではなくマーカー追記を間接検証する。
-        # ここでは「append_completion_marker_safe」相当の呼び出しが行われた
-        # ことを検出するため、_marker_record 系の helper を持たない代わりに
-        # sheets_client モジュール属性で append_output_record が呼ばれていない
-        # ことを上で確認 + マーカー本体のテストは run_common 単体で別途行う。
-        del marker_calls  # 明示的に未使用（コメント目的）
+        # 「中止」マーカーも書かない（P-028 改訂: 停止理由は GitHub の実行画面へ）
+        mock_sheets_client.append_completion_marker.assert_not_called()
+        # タブの自動作成もしない
+        mock_sheets_client.read_master_records.assert_called_once_with(
+            sheet_name="参加者マスター(新人育成塾)", create_if_missing=False,
+        )
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -2042,8 +2056,11 @@ class TestRunGoogleAuthFailFast(unittest.TestCase):
         )
         mock_drive_client.download_pdf.side_effect = _RefreshError("expired")
 
-        with self.assertRaises(PermanentRunFailureError):
+        with self.assertRaises(PermanentRunFailureError) as cm:
             main_module.run(test_count=0, profile_name="jissen_default")
+
+        # 元の RefreshError を __cause__ に残す（main() が Google トークンの案内を出す）
+        self.assertIsInstance(cm.exception.__cause__, _RefreshError)
 
         # 1 件目で停止（3 件ぶん失敗ループしない）
         self.assertEqual(mock_drive_client.download_pdf.call_count, 1)
@@ -2382,6 +2399,130 @@ class TestTeamCaseDistribution(unittest.TestCase):
             mock_drive_client.upload_pdf_to_clinic_person.call_count, 1,
         )
         mock_sheets_client.find_team_members.assert_not_called()
+
+
+class TestMainReportsStopReasons(unittest.TestCase):
+    """``main()`` が停止理由を GitHub の実行画面（アノテーション + サマリー）に出す。"""
+
+    def _run_main(self, side_effect, tmp_dir: str):
+        summary = os.path.join(tmp_dir, "summary.md")
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": summary}
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", ["main.py", "--target-folder", "x"]), \
+             patch.object(main_module, "run", side_effect=side_effect), \
+             patch.dict(os.environ, env), \
+             contextlib.redirect_stdout(stdout):
+            try:
+                main_module.main()
+            except BaseException as e:  # noqa: BLE001 — 終了の仕方そのものを検証する
+                raised: BaseException | None = e
+            else:
+                raised = None
+        summary_text = ""
+        if os.path.exists(summary):
+            with open(summary, encoding="utf-8") as f:
+                summary_text = f.read()
+        return raised, stdout.getvalue(), summary_text
+
+    def test_operator_error_exits_1_with_annotation_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raised, out, summary = self._run_main(
+                OperatorInputError("target_folder「x」が見つかりません。\n- a\n- b"), tmp,
+            )
+        self.assertIsInstance(raised, SystemExit)
+        self.assertEqual(raised.code, 1)
+        self.assertTrue(raised.__suppress_context__)
+        self.assertIn("::error title=実行を中止しました", out)
+        self.assertIn("見つかりません。%0A- a%0A- b", out)
+        self.assertIn("### 実行を中止しました（入力・設定の確認が必要です）", summary)
+        self.assertIn("見つかりません。  \n- a  \n- b", summary)
+
+    def test_unexpected_error_is_reraised_without_its_text_in_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raised, out, summary = self._run_main(
+                KeyError("secret-detail-https://example.com/x"), tmp,
+            )
+        self.assertIsInstance(raised, KeyError)
+        self.assertIn("::error title=想定外のエラーで停止しました", out)
+        self.assertIn("KeyError（詳細はジョブログの Traceback", summary)
+        self.assertNotIn("secret-detail", summary)
+
+    def test_usage_error_still_exits_2(self):
+        with patch.object(
+            sys, "argv", ["main.py", "--profile", "a", "--target-folder", "b"],
+        ), patch.object(main_module, "run") as mock_run, \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                main_module.main()
+        self.assertEqual(cm.exception.code, 2)
+        mock_run.assert_not_called()
+
+
+class TestRunPreflightStops(unittest.TestCase):
+    """入口での停止: API キー未設定 / 入力フォルダに PDF が 0 件。"""
+
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    @patch("src.discover.resolve_context")
+    @patch("src.main.ensure_fonts")
+    def test_missing_api_key_stops_before_any_drive_or_sheets_call(
+        self, mock_ensure_fonts, mock_resolve_context, mock_drive_client,
+        mock_sheets_client,
+    ):
+        with patch("src.config.ANTHROPIC_API_KEY", ""):
+            with self.assertRaises(OperatorInputError) as cm:
+                main_module.run(test_count=0, target_folder="新人育成塾")
+        self.assertIn("ANTHROPIC_API_KEY", str(cm.exception))
+        mock_resolve_context.assert_not_called()
+        mock_drive_client.list_pdfs.assert_not_called()
+        self.assertEqual(mock_sheets_client.mock_calls, [])
+
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    @patch("src.discover.resolve_context")
+    @patch("src.main.ensure_fonts")
+    def test_list_mode_does_not_need_api_key(
+        self, mock_ensure_fonts, mock_resolve_context, mock_drive_client,
+        mock_sheets_client,
+    ):
+        with patch("src.config.ANTHROPIC_API_KEY", ""), \
+             patch("src.config.DRIVE_INPUT_ROOT", "root"), \
+             patch("src.discover.list_target_folder_names", return_value=["a"]):
+            main_module.run(target_folder="__list__")
+
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    @patch("src.discover.resolve_context")
+    @patch("src.main.ensure_fonts")
+    def test_empty_input_folder_warns_and_writes_nothing(
+        self, mock_ensure_fonts, mock_resolve_context, mock_drive_client,
+        mock_sheets_client,
+    ):
+        """#143/#144: PDF 0 件 → 警告して正常終了。完了マーカー・シートタブは作らない。"""
+        mock_resolve_context.return_value = DiscoveredContext(
+            target_folder_name="2026新人スタッフ育成塾第3回",
+            input_folder_id="in_id",
+            output_folder_id="out_id",
+            output_sheet_name="2026新人スタッフ育成塾第3回",
+            master_sheet_name="参加者マスター(新人スタッフ育成塾)",
+        )
+        mock_drive_client.list_pdfs.return_value = []
+        stdout = io.StringIO()
+        with patch("src.config.DRIVE_INPUT_ROOT", "ir"), \
+             patch("src.config.DRIVE_OUTPUT_ROOT", "or"), \
+             patch("src.config.SPREADSHEET_ID", "sid"), \
+             patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             contextlib.redirect_stdout(stdout):
+            main_module.run(test_count=0, target_folder="2026新人スタッフ育成塾第3回")
+
+        self.assertIn(
+            "::warning title=入力フォルダに PDF がありません::入力フォルダ"
+            "「2026新人スタッフ育成塾第3回」に PDF が 0 件でした。",
+            stdout.getvalue(),
+        )
+        mock_sheets_client.append_completion_marker.assert_not_called()
+        mock_sheets_client.append_output_record.assert_not_called()
+        mock_sheets_client.read_master_records.assert_not_called()
 
 
 if __name__ == "__main__":

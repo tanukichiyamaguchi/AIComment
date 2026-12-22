@@ -15,6 +15,7 @@ from src.utils import (
     sanitize_filename,
     is_team_filename,
     mask_name,
+    suggest_similar_names,
 )
 
 
@@ -529,6 +530,67 @@ class TestIsTeamFilename(unittest.TestCase):
 
     def test_non_string_input(self):
         self.assertFalse(is_team_filename(None))
+
+
+class TestSuggestSimilarNames(unittest.TestCase):
+    """``suggest_similar_names``: 「もしかして」候補（表示専用）。"""
+
+    # 本番の DRIVE_INPUT_ROOT 直下と同じ形のフォルダ名
+    FOLDERS = sorted([
+        "2026-18CDCSS",
+        "2026スーパースタッフ育成塾",
+        "2026新人スタッフ育成塾第1回",
+        "2026新人スタッフ育成塾第2回",
+        "2026新人スタッフ育成塾第3回",
+        "テスト新人育成塾",
+        "経営塾ベーシック",
+        "経営塾ベーシック_再実行",
+    ])
+
+    def test_calibration_cases_rank_intended_folder_first(self):
+        cases = {
+            "2026新人育成塾第2回": "2026新人スタッフ育成塾第2回",
+            "経営塾ベーシック再実行": "経営塾ベーシック_再実行",
+            "スーパースタッフ育成塾": "2026スーパースタッフ育成塾",
+        }
+        for query, expected in cases.items():
+            with self.subTest(query=query):
+                result = suggest_similar_names(query, self.FOLDERS)
+                self.assertTrue(result, f"no suggestion for {query}")
+                self.assertEqual(result[0], expected)
+
+    def test_limit_and_order_by_similarity(self):
+        result = suggest_similar_names("2026新人育成塾第2回", self.FOLDERS, limit=2)
+        self.assertEqual(
+            result, ["2026新人スタッフ育成塾第2回", "2026新人スタッフ育成塾第1回"],
+        )
+
+    def test_width_and_spaces_are_ignored(self):
+        self.assertEqual(
+            suggest_similar_names("経営塾 ベーシック＿再実行", self.FOLDERS)[0],
+            "経営塾ベーシック_再実行",
+        )
+
+    def test_unrelated_or_empty_query_gives_nothing(self):
+        self.assertEqual(suggest_similar_names("", self.FOLDERS), [])
+        self.assertEqual(suggest_similar_names("   ", self.FOLDERS), [])
+        self.assertEqual(
+            suggest_similar_names(
+                "https://docs.google.com/forms/d/e/abc/viewform", self.FOLDERS,
+            ),
+            [],
+        )
+
+    def test_containment_counts_even_when_ratio_is_low(self):
+        """短い入力でも、候補に含まれていれば候補にする（どちら向きの包含でも）。"""
+        self.assertEqual(
+            suggest_similar_names("新人", ["2026新人スタッフ育成塾第1回", "経営塾"]),
+            ["2026新人スタッフ育成塾第1回"],
+        )
+        self.assertEqual(
+            suggest_similar_names("2026新人スタッフ育成塾第1回_追加分", ["新人スタッフ育成塾"]),
+            ["新人スタッフ育成塾"],
+        )
 
 
 if __name__ == "__main__":

@@ -140,6 +140,17 @@ class TestErrorHandling(unittest.TestCase):
         # 利用可能なプロファイル名がエラーメッセージに含まれる
         self.assertIn("jissen_default", str(ctx.exception))
 
+    def test_missing_profile_is_operator_error(self):
+        """入力ミス（運用者が直せる）なので、Traceback ではなく理由表示で止める型。"""
+        from src.errors import OperatorError
+        with self.assertRaises(profile_module.ProfileNotFoundError) as ctx:
+            profile_module.load_profile("jissen_2024_q9")
+        self.assertIsInstance(ctx.exception, OperatorError)
+        self.assertIsInstance(ctx.exception, FileNotFoundError)
+        message = str(ctx.exception)
+        self.assertIn("「jissen_2024_q9」", message)
+        self.assertIn("target_folder", message)
+
     def test_missing_input_secret_raises_value_error(self):
         """input_folder_id_secret が指す環境変数が未設定なら ValueError。"""
         # クリーンな環境で実行
@@ -156,6 +167,10 @@ class TestErrorHandling(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 profile_module.load_profile("jissen_2024_q1")
         self.assertIn("DRIVE_FOLDER_JISSEN_2024_Q1", str(ctx.exception))
+        # Secret 未設定は運用者向けの停止（OperatorInputError は ValueError でもある）
+        from src.errors import OperatorInputError
+        self.assertIsInstance(ctx.exception, OperatorInputError)
+        self.assertIn("GitHub Secret", str(ctx.exception))
 
     def test_missing_output_secret_raises_value_error(self):
         """output_folder_id_secret が指す環境変数が未設定なら ValueError。
@@ -175,6 +190,21 @@ class TestErrorHandling(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 profile_module.load_profile("jissen_2024_q1")
         self.assertIn("DRIVE_OUTPUT_JISSEN_2024_Q1", str(ctx.exception))
+        from src.errors import OperatorInputError
+        self.assertIsInstance(ctx.exception, OperatorInputError)
+
+    def test_yaml_structure_error_is_not_an_operator_error(self):
+        """必須フィールド欠落はリポジトリ側の不備 → 従来どおり plain ValueError
+        （Traceback を開発担当に見せる）。"""
+        import tempfile
+        from pathlib import Path
+        from src.errors import OperatorError
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "broken.yaml").write_text("display_name: x\n", encoding="utf-8")
+            with patch.object(profile_module, "PROFILES_DIR", Path(tmp)):
+                with self.assertRaises(ValueError) as ctx:
+                    profile_module.load_profile("broken")
+        self.assertNotIsInstance(ctx.exception, OperatorError)
 
 
 class TestProfileConfigImmutable(unittest.TestCase):

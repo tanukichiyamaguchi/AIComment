@@ -1175,6 +1175,7 @@ class TestTargetFolderE2E(unittest.TestCase):
             input_folder_id="auto_input_id",
             output_folder_id="auto_output_id",
             output_sheet_name="2024_Q1_実践事例",
+            master_sheet_name="参加者マスター(2024_Q1_実践事例)",
         )
 
     @patch("src.discover.resolve_context")

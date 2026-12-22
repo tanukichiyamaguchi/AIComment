@@ -5,17 +5,24 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import anthropic
+import httpx
 
 from src import batch_main
 from src.comment_generator import PermanentRunFailureError
 from src.config import LOGS_DIR
 from src.discover import DiscoveredContext
+from src.errors import OperatorInputError
 from src.profile import ProfileConfig
 
 
@@ -518,9 +525,11 @@ class TestRunListMode(unittest.TestCase):
         mock_list_names.assert_called_once_with("fake_root_id")
 
     @patch("src.discover.list_target_folder_names")
-    def test_list_mode_returns_when_input_root_not_set(self, mock_list_names):
+    def test_list_mode_raises_when_input_root_not_set(self, mock_list_names):
+        """DRIVE_INPUT_ROOT 未設定 → OperatorInputError（緑の空振りで終わらせない）。"""
         with patch("src.config.DRIVE_INPUT_ROOT", ""):
-            batch_main.run(target_folder="__list__")
+            with self.assertRaises(OperatorInputError):
+                batch_main.run(target_folder="__list__")
         mock_list_names.assert_not_called()
 
 
@@ -544,6 +553,7 @@ class TestRunUsesTargetFolder(unittest.TestCase):
             input_folder_id="auto_input",
             output_folder_id="auto_output",
             output_sheet_name="X",
+            master_sheet_name="参加者マスター(X)",
         )
         mock_drive.list_pdfs.return_value = []
 
@@ -578,6 +588,7 @@ class TestRunUsesTargetFolder(unittest.TestCase):
             input_folder_id="x_in",
             output_folder_id="x_out",
             output_sheet_name="X",
+            master_sheet_name="参加者マスター(X)",
         )
         mock_drive.list_pdfs.return_value = []
 
@@ -1864,33 +1875,93 @@ class TestRunResultsRecoveryEndToEnd(unittest.TestCase):
 
 
 class TestBatchHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
-    """target_folder モードで Step1（投入前ガード）と Step4（resume パスの保険）
-    の両方が、参加者マスター不在 / 0 件で ``MasterSheetEmptyError`` を送出する。
+    """target_folder モードの参加者マスター確認。
+
+    主な確認は ``discover.resolve_context`` の事前チェック（読み取りのみ・最初の
+    書き込みより前。``--step submit`` / 未回収バッチの回収も同じ経路）。Step1 は
+    マスターを読まない。Step4 は実行中に削除 / 空にされたケースの保険として
+    ``MasterSheetEmptyError`` を送出する（タブの自動作成・中止マーカーはしない）。
     """
 
-    @patch("src.batch_main.drive_client")
-    @patch("src.batch_main.sheets_client")
-    def test_step1_halts_before_anthropic_submit_when_master_is_empty(
-        self, mock_sheets, mock_drive,
-    ):
-        """Step1: マスター空 → Anthropic Batch API 投入前に即停止。"""
-        from src.run_common import MasterSheetEmptyError
-
-        cfg = batch_main.RunConfig(
+    def _strict_cfg(self) -> "batch_main.RunConfig":
+        return batch_main.RunConfig(
             display_name="自動検出: 新人育成塾",
             input_folder_id="auto_in",
             output_folder_id="auto_out",
             output_sheet_name="新人育成塾",
             master_sheet_name="参加者マスター(新人育成塾)",
             master_sheet_strict=True,
+            input_folder_name="新人育成塾",
         )
+
+    @patch("src.batch_main.drive_client")
+    @patch("src.batch_main.sheets_client")
+    def test_step1_does_not_read_master_or_write_marker(self, mock_sheets, mock_drive):
+        """Step1 は事前チェック済みのマスターを読み直さない（空タブも作らない）。"""
+        mock_sheets.get_processed_management_numbers.return_value = set()
+        mock_sheets.get_recorded_attachment_names.return_value = set()
+        mock_drive.list_pdfs.return_value = []
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)):
+            batch_main.step1_prepare(self._strict_cfg(), test_count=0)
+
+        mock_sheets.read_master_records.assert_not_called()
+        mock_sheets.append_completion_marker.assert_not_called()
+
+    @patch("src.batch_main.pdf_merger")
+    @patch("src.batch_main.pdf_creator")
+    @patch("src.batch_main.drive_client")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.ensure_fonts")
+    def test_step4_strict_reads_master_without_creating_tab(
+        self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
+    ):
+        from src.sheets_client import MasterRecord
+        _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
+        mock_sheets.get_processed_management_numbers.return_value = set()
+        mock_sheets.get_recorded_clinic_numbers.return_value = set()
+        mock_sheets.read_master_records.return_value = [
+            MasterRecord(
+                management_number="256-04", clinic_name="三浦歯科医院",
+                participant_name="白川 蓮", venue="", email="",
+            ),
+        ]
+
+        batch_main.step4_generate_pdfs(
+            self._strict_cfg(),
+            results=_make_batch_results(1),
+            items=_make_batch_items(["256-04-03【B3】読書_感想.pdf"]),
+        )
+
+        mock_sheets.read_master_records.assert_called_once_with(
+            sheet_name="参加者マスター(新人育成塾)", create_if_missing=False,
+        )
+        mock_sheets.append_output_record.assert_called_once()
+
+    @patch("src.batch_main.pdf_merger")
+    @patch("src.batch_main.pdf_creator")
+    @patch("src.batch_main.drive_client")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.ensure_fonts")
+    def test_step4_master_emptied_mid_run_raises_without_marker(
+        self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
+    ):
+        from src.run_common import MasterSheetEmptyError
+        _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
+        mock_sheets.get_processed_management_numbers.return_value = set()
         mock_sheets.read_master_records.return_value = []
 
         with self.assertRaises(MasterSheetEmptyError):
-            batch_main.step1_prepare(cfg, test_count=0)
+            batch_main.step4_generate_pdfs(
+                self._strict_cfg(),
+                results=_make_batch_results(1),
+                items=_make_batch_items(["256-04-03【B3】読書_感想.pdf"]),
+            )
 
-        # PDF 一覧の取得すら走らない（事前ガード）
-        mock_drive.list_pdfs.assert_not_called()
+        mock_drive.download_pdf.assert_not_called()
+        mock_sheets.append_output_record.assert_not_called()
+        mock_sheets.append_completion_marker.assert_not_called()
 
     @patch("src.batch_main.drive_client")
     @patch("src.batch_main.sheets_client")
@@ -1927,7 +1998,9 @@ class TestBatchHardFailOnEmptyMasterInTargetFolderMode(unittest.TestCase):
     def test_step1_profile_mode_does_not_halt_on_empty_master(self):
         """プロファイルモード（strict=False）はマスター空でも HARD FAIL しない。"""
         with patch("src.batch_main.drive_client") as mock_drive, \
-             patch("src.batch_main.sheets_client") as mock_sheets:
+             patch("src.batch_main.sheets_client") as mock_sheets, \
+             tempfile.TemporaryDirectory() as tmp, \
+             patch.object(batch_main, "LOGS_DIR", Path(tmp)):
             mock_sheets.read_master_records.return_value = []
             mock_sheets.get_processed_management_numbers.return_value = set()
             mock_drive.list_pdfs.return_value = []
@@ -1956,15 +2029,23 @@ class TestRunCommonRequireNonEmptyMaster(unittest.TestCase):
         )
 
     def test_strict_true_with_empty_raises(self):
+        from src.errors import OperatorError
         from src.run_common import (
             MasterSheetEmptyError, require_non_empty_master,
         )
         import logging
-        with self.assertRaises(MasterSheetEmptyError):
+        with self.assertRaises(MasterSheetEmptyError) as cm:
             require_non_empty_master(
                 [], "参加者マスター(新人育成塾)", True,
                 logging.getLogger("test"),
             )
+        # 運用者向けの停止（main() が Traceback なしで理由を表示する）
+        self.assertIsInstance(cm.exception, OperatorError)
+        self.assertIsInstance(cm.exception, RuntimeError)
+        message = str(cm.exception)
+        self.assertIn("「参加者マスター(新人育成塾)」を読み込めません", message)
+        self.assertIn("同じ target_folder で再実行", message)
+        self.assertNotIn("= 入力フォルダ名", message)
 
 
 class TestZeroNewItemsGracefulExit(unittest.TestCase):
@@ -2925,6 +3006,157 @@ class TestTeamCaseDistributionBatch(unittest.TestCase):
 
         self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 1)
         mock_sheets.find_team_members.assert_not_called()
+
+
+def _not_found_error() -> anthropic.NotFoundError:
+    request = httpx.Request("GET", "https://api.anthropic.com/v1/messages/batches/x")
+    return anthropic.NotFoundError(
+        "not found", response=httpx.Response(404, request=request), body=None,
+    )
+
+
+class TestWrongBatchId(unittest.TestCase):
+    """存在しない batch_id（入力ミス / 29 日の保持期限切れ）。"""
+
+    @patch("src.batch_main.time.sleep")
+    @patch("src.batch_main.comment_generator")
+    def test_step3_reraises_not_found_without_polling(self, mock_gen, mock_sleep):
+        """404 は待っても直らない → ポーリング期限まで再試行せず即座に送出。"""
+        mock_gen.get_batch_status.side_effect = _not_found_error()
+        with self.assertRaises(anthropic.NotFoundError):
+            batch_main.step3_wait_and_get_results("msgbatch_typo", max_wait=3600)
+        mock_gen.get_batch_status.assert_called_once_with("msgbatch_typo")
+        mock_sleep.assert_not_called()
+
+    @patch("src.batch_main.step3_wait_and_get_results")
+    def test_results_path_maps_not_found_to_operator_input_error(self, mock_step3):
+        mock_step3.side_effect = _not_found_error()
+        with self.assertRaises(OperatorInputError) as cm:
+            batch_main._collect_results_for_batches(["msgbatch_typo"], 600)
+        message = str(cm.exception)
+        self.assertIn("バッチ ID「msgbatch_typo」が Anthropic 側に見つかりません", message)
+        self.assertIn("29日以上経過", message)
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertTrue(cm.exception.__suppress_context__)
+
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main.comment_generator")
+    def test_run_step_results_with_unknown_batch_id_is_operator_error(
+        self, mock_gen, mock_step4,
+    ):
+        mock_gen.get_batch_status.side_effect = _not_found_error()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)), \
+                patch.object(batch_main.discover, "resolve_run_config",
+                             return_value=_make_profile()):
+            with self.assertRaises(OperatorInputError):
+                batch_main.run(
+                    batch_mode=True, step="results", batch_id="msgbatch_typo",
+                )
+        mock_step4.assert_not_called()
+
+
+class TestBatchPreflightStops(unittest.TestCase):
+    """入口での停止: API キー未設定 / 入力フォルダに PDF が 0 件。"""
+
+    @patch("src.batch_main.discover.resolve_run_config")
+    def test_missing_api_key_stops_before_drive_or_sheets(self, mock_resolve):
+        for step in ("all", "prepare", "submit", "results"):
+            with self.subTest(step=step), \
+                    patch("src.config.ANTHROPIC_API_KEY", ""):
+                with self.assertRaises(OperatorInputError) as cm:
+                    batch_main.run(batch_mode=True, step=step, batch_id="b1")
+                self.assertIn("ANTHROPIC_API_KEY", str(cm.exception))
+        mock_resolve.assert_not_called()
+
+    @patch("src.batch_main._mark_batches_done")
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main.discover.resolve_run_config")
+    def test_step_pdfs_does_not_need_api_key(self, mock_resolve, mock_step4, mock_mark):
+        mock_resolve.return_value = _make_profile()
+        with patch("src.config.ANTHROPIC_API_KEY", ""), \
+                patch.object(batch_main, "_load_results_from_disk", return_value={}):
+            batch_main.run(batch_mode=True, step="pdfs")
+        mock_step4.assert_called_once()
+
+    @patch("src.batch_main.step3_wait_and_get_results")
+    @patch("src.batch_main.step2_submit_batch")
+    @patch("src.batch_main.drive_client")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.discover.resolve_run_config")
+    def test_empty_input_folder_warns_and_writes_nothing(
+        self, mock_resolve, mock_sheets, mock_drive, mock_step2, mock_step3,
+    ):
+        """#143/#144: PDF 0 件 → 警告して正常終了。未回収バッチの確認は従来どおり先に行う。"""
+        mock_resolve.return_value = batch_main.RunConfig(
+            display_name="自動検出: 2026新人スタッフ育成塾第3回",
+            input_folder_id="in_id",
+            output_folder_id="out_id",
+            output_sheet_name="2026新人スタッフ育成塾第3回",
+            master_sheet_name="参加者マスター(新人スタッフ育成塾)",
+            master_sheet_strict=True,
+            input_folder_name="2026新人スタッフ育成塾第3回",
+        )
+        mock_sheets.get_open_batch_ids.return_value = []
+        mock_sheets.get_processed_management_numbers.return_value = set()
+        mock_sheets.get_recorded_attachment_names.return_value = set()
+        mock_drive.list_pdfs.return_value = []
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)), \
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                contextlib.redirect_stdout(stdout):
+            batch_main.run(batch_mode=True, step="all")
+            # 前回分の準備データが残って誤投入されないよう、空の準備データを書く
+            self.assertEqual(json.loads((Path(tmp) / "batch_prep.json").read_text()), [])
+
+        self.assertIn(
+            "::warning title=入力フォルダに PDF がありません::入力フォルダ"
+            "「2026新人スタッフ育成塾第3回」に PDF が 0 件でした。",
+            stdout.getvalue(),
+        )
+        mock_sheets.get_open_batch_ids.assert_called_once()  # resume は先に走る
+        mock_step2.assert_not_called()
+        mock_step3.assert_not_called()
+        mock_sheets.append_completion_marker.assert_not_called()
+        mock_sheets.read_master_records.assert_not_called()
+        mock_sheets.append_output_record.assert_not_called()
+
+
+class TestBatchMainReportsStopReasons(unittest.TestCase):
+    """``batch_main.main()`` も停止理由を GitHub の実行画面に出す（--no-batch 委譲含む）。"""
+
+    def test_operator_error_exits_1_with_annotation(self):
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = os.path.join(tmp, "summary.md")
+            with patch.object(sys, "argv", ["batch_main.py", "--no-batch"]), \
+                    patch.object(batch_main, "run",
+                                 side_effect=OperatorInputError("入力ミスです")), \
+                    patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
+                                            "GITHUB_STEP_SUMMARY": summary}), \
+                    contextlib.redirect_stdout(stdout):
+                with self.assertRaises(SystemExit) as cm:
+                    batch_main.main()
+            with open(summary, encoding="utf-8") as f:
+                summary_text = f.read()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("::error title=実行を中止しました", stdout.getvalue())
+        self.assertIn("入力ミスです", summary_text)
+
+    def test_permanent_failure_exits_1_with_balance_guide(self):
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", ["batch_main.py"]), \
+                patch.object(batch_main, "run", side_effect=PermanentRunFailureError(
+                    "Error code: 400 - credit balance is too low")), \
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                contextlib.redirect_stdout(stdout):
+            with self.assertRaises(SystemExit) as cm:
+                batch_main.main()
+        self.assertEqual(cm.exception.code, 1)
+        out = stdout.getvalue()
+        self.assertIn("::error title=AI の残高不足または認証エラーで停止しました", out)
+        self.assertIn("詳細: Error code: 400 - credit balance is too low", out)
 
 
 if __name__ == "__main__":

@@ -83,13 +83,19 @@ jobs:
           # 2. target_folder 指定 → フォルダ自動検出モード（profile より優先）
           # 3. profile 指定        → 既存プロファイルモード
           # 4. どちらも未指定      → jissen_default プロファイル（既存挙動）
+          #
+          # 自由入力（target_folder / profile / batch_id）は式展開でスクリプト本文に
+          # 直接埋め込まず、環境変数 IN_* 経由で渡す（引用符や $ を含む入力で
+          # スクリプトが壊れたり、入力がコマンドとして実行されたりしないように）。
+          # 「--オプション=値」の形にして、値が - で始まっても別のオプションと
+          # 解釈されないようにする。引数は bash 配列で組み立てる。
           if [ "${{ inputs.batch_mode }}" = "true" ]; then
             ENTRY="python -m src.batch_main"
           else
             ENTRY="python -m src.main"
           fi
 
-          STEP_FLAG=""
+          STEP_ARGS=()
           if [ "${{ inputs.step }}" != "all" ]; then
             # step 指定は batch_main 専用（通常モードには step 概念がない）。
             if [ "${{ inputs.batch_mode }}" != "true" ]; then
@@ -97,41 +103,45 @@ jobs:
               exit 1
             fi
             if [ "${{ inputs.step }}" = "results" ]; then
-              if [ -z "${{ inputs.batch_id }}" ]; then
+              if [ -z "$IN_BATCH_ID" ]; then
                 echo "::error::step=results を使うときは batch_id 必須（例 msgbatch_xxx）"
                 exit 1
               fi
-              STEP_FLAG="--step results --batch-id ${{ inputs.batch_id }}"
+              STEP_ARGS=(--step results "--batch-id=$IN_BATCH_ID")
             else
               # prepare / submit / pdfs: batch-orchestrator の分割実行運用。
               # 前段の logs/（batch_prep.json 等）が必要な step は、アーティ
               # ファクトから logs/ を手動復元した上で使う（description 参照）。
-              STEP_FLAG="--step ${{ inputs.step }}"
+              STEP_ARGS=(--step "${{ inputs.step }}")
             fi
           fi
 
           # 結果ポーリングの最大待機（Batch モードのみ。src.main には無い引数）。
-          POLL_FLAG=""
+          POLL_ARGS=()
           if [ "${{ inputs.batch_mode }}" = "true" ]; then
-            POLL_FLAG="--poll-max-minutes ${{ inputs.poll_max_minutes }}"
+            POLL_ARGS=(--poll-max-minutes "${{ inputs.poll_max_minutes }}")
           fi
 
-          if [ -n "${{ inputs.target_folder }}" ]; then
+          if [ -n "$IN_TARGET_FOLDER" ]; then
             $ENTRY \
-              --target-folder "${{ inputs.target_folder }}" \
-              --test-count ${{ inputs.test_count }} \
-              $STEP_FLAG $POLL_FLAG
-          elif [ -n "${{ inputs.profile }}" ]; then
+              "--target-folder=$IN_TARGET_FOLDER" \
+              --test-count "${{ inputs.test_count }}" \
+              "${STEP_ARGS[@]}" "${POLL_ARGS[@]}"
+          elif [ -n "$IN_PROFILE" ]; then
             $ENTRY \
-              --profile "${{ inputs.profile }}" \
-              --test-count ${{ inputs.test_count }} \
-              $STEP_FLAG $POLL_FLAG
+              "--profile=$IN_PROFILE" \
+              --test-count "${{ inputs.test_count }}" \
+              "${STEP_ARGS[@]}" "${POLL_ARGS[@]}"
           else
             $ENTRY \
-              --test-count ${{ inputs.test_count }} \
-              $STEP_FLAG $POLL_FLAG
+              --test-count "${{ inputs.test_count }}" \
+              "${STEP_ARGS[@]}" "${POLL_ARGS[@]}"
           fi
         env:
+          # 自由入力のワークフロー入力（スクリプトには環境変数として渡す。上記参照）
+          IN_TARGET_FOLDER: ${{ inputs.target_folder }}
+          IN_PROFILE: ${{ inputs.profile }}
+          IN_BATCH_ID: ${{ inputs.batch_id }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           # jissen_default プロファイル用（既存）
           DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}

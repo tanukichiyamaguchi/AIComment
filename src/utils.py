@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import logging.handlers
 import re
@@ -259,6 +260,33 @@ def normalize_name_for_match(name: str) -> str:
         name = str(name)
     nfkc = unicodedata.normalize("NFKC", name)
     return re.sub(r"\s+", "", nfkc)
+
+
+def suggest_similar_names(
+    query: str,
+    candidates: list[str],
+    limit: int = 3,
+) -> list[str]:
+    """``query`` に似た名前を ``candidates`` から最大 ``limit`` 件選ぶ（表示専用）。
+
+    ``normalize_name_for_match`` 後の文字列で比較し、類似度（difflib の ratio）が
+    0.6 以上、またはどちらかがもう一方を含むものを類似度の高い順に返す。
+    同率は ``candidates`` の順序を保つ。エラーメッセージの「もしかして」表示に
+    使うだけで、自動選択には使わない（取り違えで別セミナーを処理しないため）。
+    """
+    key = normalize_name_for_match(query)
+    if not key:
+        return []
+    scored: list[tuple[float, str]] = []
+    for name in candidates:
+        candidate_key = normalize_name_for_match(name)
+        if not candidate_key:
+            continue
+        ratio = difflib.SequenceMatcher(None, key, candidate_key).ratio()
+        if ratio >= 0.6 or key in candidate_key or candidate_key in key:
+            scored.append((ratio, name))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [name for _, name in scored[:limit]]
 
 
 # フォントダウンロードのリトライ設定（CI / 本番の一時的ネットワーク障害対策）。

@@ -15,10 +15,13 @@ INPUT_ROOT 配下のサブフォルダから動的に処理対象を解決し、
 
 システムが自動でやること:
     1. ``DRIVE_INPUT_ROOT`` 配下から ``target_folder`` 名のフォルダを検索
-       （``normalize_name_for_match`` で表記揺れ吸収）
-    2. ``DRIVE_OUTPUT_ROOT`` 配下に同名フォルダを作成（既存ならスキップ）
-    3. ``SPREADSHEET_ID`` に同名タブを作成（既存ならスキップ）
-    4. 既存処理パイプライン（PDF 取得 → Claude API → コメント PDF 生成
+       （``normalize_name_for_match`` で表記揺れ吸収。前後の空白・引用符や、
+       直下フォルダの Drive URL も受け付ける）
+    2. 使う参加者マスタータブを決め、空でないことを確認（読み取りのみ。
+       見つからなければ何も書き込まずに停止し、既存タブの一覧を表示する）
+    3. ``DRIVE_OUTPUT_ROOT`` 配下に同名フォルダを作成（既存ならスキップ）
+    4. ``SPREADSHEET_ID`` に同名タブを作成（既存ならスキップ）
+    5. 既存処理パイプライン（PDF 取得 → Claude API → コメント PDF 生成
        → 結合 → Drive 保存 → Sheets 追記）を実行
 
 管理番号は採番せず、実践事例 PDF のファイル名先頭（``NNN-NN-N`` 形式）から
@@ -32,14 +35,20 @@ INPUT_ROOT 配下のサブフォルダから動的に処理対象を解決し、
 
 from __future__ import annotations
 
+import difflib
 import logging
+import re
+import unicodedata
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
 from src import drive_client, sheets_client
 from src.config import GOOGLE_API_NUM_RETRIES, MASTER_SHEET_NAME
+from src.errors import OperatorInputError, missing_secret_message
 from src.profile import ProfileConfig, load_profile
-from src.utils import normalize_name_for_match
+from src.run_common import MasterSheetEmptyError
+from src.utils import normalize_name_for_match, suggest_similar_names
 
 logger = logging.getLogger("jissen_comment")
 
@@ -54,13 +63,14 @@ class DiscoveredContext:
         output_folder_id: 出力サブフォルダの Drive ID（自動作成済み）。
         output_sheet_name: スプレッドシートのタブ名。
         master_sheet_name: 参照すべき参加者マスタータブ名。``resolve_context`` が
-            既存タブの名寄せ（``resolve_master_sheet_name``）で決定する。
+            既存タブの名寄せ（``resolve_master_sheet_name``）で決定する
+            （実在し、参加者が 1 件以上あるタブ）。
     """
     target_folder_name: str
     input_folder_id: str
     output_folder_id: str
     output_sheet_name: str
-    master_sheet_name: str = ""
+    master_sheet_name: str
 
 
 @dataclass(frozen=True)
@@ -70,14 +80,17 @@ class RunConfig:
     インターフェースだけに依存することで、分岐コードを最小化する。
 
     ``master_sheet_name`` は参加者マスターシート名（医院名標準化 + Gmail
-    下書きの TO ルックアップ用）。自動検出モードでは
-    ``参加者マスター(<target_folder_name>)`` を派生する。セミナーごとに 1 タブ
-    で運用する想定で、対象セミナーの参加者を独立したタブで保持する。
+    下書きの TO ルックアップ用）。自動検出モードでは ``resolve_context`` が
+    既存の ``参加者マスター(<セミナー名>)`` タブから名寄せで決める。セミナー
+    ごとに 1 タブで運用する想定で、対象セミナーの参加者を独立したタブで保持する。
 
     ``master_sheet_strict`` は「タブ不在 / 0 件」を HARD FAIL にする運用フラグ。
-    自動検出モードでは ``True``（マスタータブ準備漏れを即停止で検知する）、
-    プロファイルモードでは ``False``（共有 ``参加者マスター`` を 1 枚で
-    使い回す既存運用の互換性維持）。
+    自動検出モードでは ``True``（マスタータブ準備漏れを即停止で検知し、
+    タブの自動作成もしない）、プロファイルモードでは ``False``（共有
+    ``参加者マスター`` を 1 枚で使い回す既存運用の互換性維持）。
+
+    ``input_folder_name`` は入力フォルダの表示名（自動検出モードのみ。
+    プロファイルモードはフォルダ ID しか持たないため空）。
     """
     display_name: str
     input_folder_id: str
@@ -85,6 +98,7 @@ class RunConfig:
     output_sheet_name: str
     master_sheet_name: str = MASTER_SHEET_NAME
     master_sheet_strict: bool = False
+    input_folder_name: str = ""
 
     @classmethod
     def from_profile(cls, profile: ProfileConfig) -> "RunConfig":
@@ -104,20 +118,16 @@ class RunConfig:
     def from_discovered(cls, ctx: DiscoveredContext) -> "RunConfig":
         # 参加者マスタータブ名は ``resolve_context`` 内で
         # ``resolve_master_sheet_name`` により既存タブの名寄せ（フォルダ名が
-        # セミナー名を含むかの部分一致 + 最長一致）で決定済み。マッチしない
-        # ときは ``参加者マスター(<target_folder_name>)`` が入る（その場合
-        # タブが実在しなければ ``master_sheet_strict=True`` で HARD FAIL）。
-        master_sheet_name = (
-            ctx.master_sheet_name
-            or f"参加者マスター({ctx.target_folder_name})"
-        )
+        # セミナー名を含むかの部分一致 + 最長一致）で決定・空でないことまで
+        # 確認済み（見つからなければ resolve_context が停止している）。
         return cls(
             display_name=f"自動検出: {ctx.target_folder_name}",
             input_folder_id=ctx.input_folder_id,
             output_folder_id=ctx.output_folder_id,
             output_sheet_name=ctx.output_sheet_name,
-            master_sheet_name=master_sheet_name,
+            master_sheet_name=ctx.master_sheet_name,
             master_sheet_strict=True,
+            input_folder_name=ctx.target_folder_name,
         )
 
 
@@ -146,17 +156,14 @@ def resolve_run_config(
 def handle_list_mode(logger_: logging.Logger | None = None) -> None:
     """``--target-folder __list__`` の処理。候補名を列挙してログ出力する。
 
-    ``DRIVE_INPUT_ROOT`` が未設定なら早期 return（クラッシュさせない）。
+    Raises:
+        OperatorInputError: ``DRIVE_INPUT_ROOT`` が未設定（候補を列挙できない
+            ため、成功扱いで終わらせず停止理由を表示する）。
     """
     log = logger_ or logger
     from src.config import DRIVE_INPUT_ROOT
     if not DRIVE_INPUT_ROOT:
-        log.error(
-            "DRIVE_INPUT_ROOT が未設定です。"
-            "フォルダ自動検出モードを使うには Secret/環境変数 DRIVE_INPUT_ROOT を"
-            "設定してください。"
-        )
-        return
+        raise OperatorInputError(missing_secret_message("DRIVE_INPUT_ROOT"))
     names = list_target_folder_names(DRIVE_INPUT_ROOT)
     log.info(f"利用可能な target_folder ({len(names)} 件): {names}")
 
@@ -213,6 +220,36 @@ def list_input_subfolders(
     return all_folders
 
 
+# 前後に付いていたら取り除く引用符（コピー＆ペーストで紛れ込みやすいもの）。
+_QUOTE_CHARS = "\"'「」『』“”‘’"
+
+# エラーメッセージで DRIVE_INPUT_ROOT を指す呼び方（README の用語に合わせる）。
+_INPUT_ROOT_LABEL = "入力用の親フォルダ（DRIVE_INPUT_ROOT）"
+
+# URL らしい入力: ``https://`` 等のスキーム付き / ``www.`` 始まり / ``ドメイン/…``。
+_URL_LIKE_RE = re.compile(
+    r"^(?:[a-z][a-z0-9+.\-]*://|www\.|[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.[a-z]{2,}/)",
+    re.IGNORECASE,
+)
+_DRIVE_FOLDER_PATH_RE = re.compile(r"/folders/([A-Za-z0-9_\-]+)")
+
+_MASTER_TAB_PREFIX = "参加者マスター("
+_MASTER_TAB_SUFFIX = ")"
+_MASTER_HEADER_TEXT = "管理番号 / 医院名 / 参加者名 / 申し込み会場 / メールアドレス / 所属チーム"
+
+
+def clean_cli_text(value: str) -> str:
+    """ワークフロー入力の文字列を整える（NFKC → 前後の空白・引用符を除去）。
+
+    コピー＆ペーストで紛れ込みやすい前後の空白・改行と、``"名前"`` /
+    ``「名前」`` のような囲みの引用符を取り除く（重なっていても繰り返し除去）。
+    """
+    text = unicodedata.normalize("NFKC", value).strip()
+    while text and (text[0] in _QUOTE_CHARS or text[-1] in _QUOTE_CHARS):
+        text = text.strip(_QUOTE_CHARS).strip()
+    return text
+
+
 def resolve_context(
     target_folder: str,
     input_root_id: str,
@@ -223,16 +260,19 @@ def resolve_context(
 ) -> DiscoveredContext:
     """``target_folder`` 名から実行コンテキストを解決する。
 
-    手順:
-        1. ``INPUT_ROOT`` 配下から ``target_folder`` 名のフォルダを find
-           （``normalize_name_for_match`` マッチ）。
-        2. ``OUTPUT_ROOT`` 配下に同名フォルダを find_or_create。
-        3. ``SPREADSHEET_ID`` に同名タブを find_or_create（実際の create は
-           ``sheets_client._ensure_output_sheet`` 経由で append 時に走る。
-           ここでは sheet 名のみ決定する）。
+    手順（書き込みは 3 だけ。1・2 で停止したときは Drive・スプレッドシートに
+    何も残らない）:
+        1. ``INPUT_ROOT`` 配下から ``target_folder`` のフォルダを探す（読み取り。
+           ``_match_target_folder``）。
+        2. 参加者マスタータブの一覧と件数を読み、使うタブを決める（読み取り。
+           ``resolve_master_sheet_name``。無い / 空なら停止）。
+        3. ``OUTPUT_ROOT`` 配下に同名フォルダを find_or_create。
+        出力シートのタブ名はフォルダ名と同じ（実際の作成は append 時に
+        ``sheets_client`` が冪等に行う。ここでは名前だけ決める）。
 
     Args:
-        target_folder: ユーザー指定のフォルダ名（表記揺れ許容）
+        target_folder: ユーザー指定のフォルダ名（表記揺れ・前後の空白や引用符、
+            直下フォルダの Drive URL を許容）
         input_root_id: 入力 ROOT の Drive ID
         output_root_id: 出力 ROOT の Drive ID
         spreadsheet_id: 出力先スプレッドシートの ID（タブ名は actual_name と同じ）
@@ -244,42 +284,45 @@ def resolve_context(
         ``DiscoveredContext``
 
     Raises:
-        ValueError: ``target_folder`` が ``INPUT_ROOT`` 配下に見つからない、
-            または各種 ID が空。
+        OperatorInputError: ``target_folder`` が空・見つからない・URL、または
+            各種 Secret が未設定（``ValueError`` のサブクラス）。
+        MasterSheetEmptyError: 使える参加者マスタータブが無い / 空。
     """
-    if not target_folder:
-        raise ValueError("target_folder が空です")
-    if not input_root_id:
-        raise ValueError("input_root_id が空です（DRIVE_INPUT_ROOT 未設定）")
-    if not output_root_id:
-        raise ValueError("output_root_id が空です（DRIVE_OUTPUT_ROOT 未設定）")
-    if not spreadsheet_id:
-        raise ValueError("spreadsheet_id が空です（SPREADSHEET_ID 未設定）")
-
-    # 1. INPUT_ROOT 配下のサブフォルダを取得し、normalize マッチで検索
-    folders = list_input_subfolders(input_root_id, service_drive)
-    target_normalized = normalize_name_for_match(target_folder)
-    matched = next(
-        (f for f in folders if normalize_name_for_match(f["name"]) == target_normalized),
-        None,
-    )
-    if not matched:
-        available = ", ".join(sorted(f["name"] for f in folders))
-        raise ValueError(
-            f"target_folder '{target_folder}' が DRIVE_INPUT_ROOT 配下に "
-            f"見つかりません。利用可能: {available}"
+    target = clean_cli_text(target_folder or "")
+    if not target:
+        raise OperatorInputError(
+            "target_folder が空です（空白や引用符だけが入力されています）。"
+            "処理するフォルダの名前を入力してください。"
         )
+    for secret_name, value in (
+        ("DRIVE_INPUT_ROOT", input_root_id),
+        ("DRIVE_OUTPUT_ROOT", output_root_id),
+        ("SPREADSHEET_ID", spreadsheet_id),
+    ):
+        if not value:
+            raise OperatorInputError(missing_secret_message(secret_name))
 
+    # 1. INPUT_ROOT 配下のサブフォルダから対象を特定（読み取りのみ）
+    folders = list_input_subfolders(input_root_id, service_drive)
+    matched = _match_target_folder(target, folders)
     actual_name = matched["name"]  # Drive 上の元表記を採用（表示優先）
     input_folder_id = matched["id"]
 
-    if actual_name != target_folder:
+    if normalize_name_for_match(actual_name) != normalize_name_for_match(target):
+        logger.info(f"Drive: target_folder の URL からフォルダを特定 (実体='{actual_name}')")
+    elif actual_name != target_folder:
         logger.info(
             f"Drive: target_folder 表記揺れを検知 "
             f"(要求='{target_folder}', 実体='{actual_name}')"
         )
 
-    # 2. 出力フォルダを find_or_create（既存の drive_client.find_or_create_folder
+    # 2. 参加者マスタータブの名寄せ + 空チェック（読み取りのみ）。最初の書き込み
+    #    （3 の出力フォルダ作成）より前に行い、停止時にゴミを残さない。
+    #    タブ一覧の取得失敗は握りつぶさない（名寄せ不能のまま進めない）。
+    tab_counts = sheets_client.list_master_sheet_tabs(spreadsheet_id)
+    master_sheet_name = resolve_master_sheet_name(actual_name, tab_counts)
+
+    # 3. 出力フォルダを find_or_create（既存の drive_client.find_or_create_folder
     #    を流用し、同じ表記揺れ吸収ロジックで重複作成を防ぐ）
     output_folder_id = drive_client.find_or_create_folder(
         folder_name=actual_name,
@@ -287,25 +330,9 @@ def resolve_context(
         service=service_drive,
     )
 
-    # 3. シートタブ名 = フォルダ名（簡素優先）。実際の addSheet は
-    #    sheets_client._ensure_output_sheet が append 時に冪等実行する。
+    # シートタブ名 = フォルダ名（簡素優先）。実際の addSheet は
+    # sheets_client._ensure_output_sheet が append 時に冪等実行する。
     output_sheet_name = actual_name
-
-    # 4. 参加者マスタータブ名の名寄せ。スプレッドシートに既存の
-    #    ``参加者マスター(<セミナー名>)`` 形式タブを列挙し、入力フォルダ名が
-    #    そのセミナー名を含むなら対応するマスタータブを使う（最長一致）。
-    #    マッチしないときは ``参加者マスター(<actual_name>)`` を返し、後段の
-    #    HARD FAIL ガード（``master_sheet_strict=True``）で運用者に通知する。
-    try:
-        available_master_tabs = sheets_client.list_master_sheet_tabs(spreadsheet_id)
-    except Exception as e:
-        # タブ列挙の失敗は名寄せをスキップして fallback に倒す（致命扱いしない）。
-        # 後段で空マスター判定の HARD FAIL に至るので silent miss にはならない。
-        logger.warning(
-            f"参加者マスタータブの列挙に失敗（名寄せスキップ・fallback 動作）: {e}"
-        )
-        available_master_tabs = []
-    master_sheet_name = resolve_master_sheet_name(actual_name, available_master_tabs)
 
     ctx = DiscoveredContext(
         target_folder_name=actual_name,
@@ -322,65 +349,268 @@ def resolve_context(
     return ctx
 
 
+def _folder_listing(names: list[str]) -> str:
+    """直下フォルダ名の一覧（``- 名前`` の箇条書き）。無ければその旨の案内。"""
+    if not names:
+        return (
+            f"{_INPUT_ROOT_LABEL}の直下にフォルダが 1 つもありません。Drive で"
+            f"セミナーごとのフォルダを作り、PDF をアップロードしてから実行して"
+            f"ください（フォルダがあるのに表示されない場合は、DRIVE_INPUT_ROOT の"
+            f"フォルダ ID が正しいか管理者に確認してください）。"
+        )
+    bullets = "\n".join(f"- {name}" for name in names)
+    return f"{_INPUT_ROOT_LABEL}の直下にあるフォルダ:\n{bullets}"
+
+
+def _parse_url_target(text: str) -> tuple[str, str]:
+    """URL らしい入力から (ホスト名, Drive フォルダ ID) を取り出す（無ければ空）。"""
+    try:
+        parts = urllib.parse.urlsplit(text if "://" in text else f"https://{text}")
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return "", ""
+    if host != "drive.google.com":
+        return host, ""
+    path_match = _DRIVE_FOLDER_PATH_RE.search(parts.path)
+    if path_match:
+        return host, path_match.group(1)
+    return host, urllib.parse.parse_qs(parts.query).get("id", [""])[0]
+
+
+def _match_target_folder(
+    target: str,
+    folders: list[dict[str, str]],
+) -> dict[str, str]:
+    """整形済みの ``target`` に対応する INPUT_ROOT 直下のフォルダを返す。
+
+    1. フォルダ名の一致（``normalize_name_for_match``: 全角/半角・空白を無視）。
+       実在するフォルダ名が常に最優先（URL 判定より先）。
+    2. URL らしい入力: 直下フォルダの Drive URL（``/folders/<id>`` /
+       ``?id=<id>``）ならそのフォルダ（追加の API 呼び出しなし）。それ以外の
+       URL は停止。URL 全体はメッセージに出さない（Drive の URL には親フォルダの
+       ID が含まれ得るため、ホスト名だけ示す）。
+    3. 見つからない: 似た名前（もしかして）と全フォルダ名を示して停止。似た
+       名前を自動で選ぶことはしない（別セミナーの取り違え防止）。
+
+    Raises:
+        OperatorInputError: 対応するフォルダが無い。
+    """
+    target_key = normalize_name_for_match(target)
+    for folder in folders:
+        if normalize_name_for_match(folder["name"]) == target_key:
+            return folder
+
+    names = sorted(f["name"] for f in folders)
+    if _URL_LIKE_RE.match(target):
+        host, folder_id = _parse_url_target(target)
+        if folder_id:
+            for folder in folders:
+                if folder["id"] == folder_id:
+                    return folder
+        what = f"URL（{host}）" if host else "URL"
+        drive_note = (
+            "Google ドライブの URL で指定できるのは、入力用の親フォルダの直下に"
+            "あるフォルダの URL だけです。"
+            if host == "drive.google.com" else ""
+        )
+        raise OperatorInputError(
+            f"target_folder に {what}が入力されています。フォルダの『名前』を"
+            f"入力してください（下の一覧のどれか）。{drive_note}\n"
+            f"{_folder_listing(names)}"
+        )
+
+    lines = [
+        f"target_folder「{target}」という名前のフォルダが、{_INPUT_ROOT_LABEL}の"
+        f"直下に見つかりません。"
+    ]
+    suggestions = suggest_similar_names(target, names)
+    if suggestions:
+        lines.append("もしかして: " + " / ".join(f"「{n}」" for n in suggestions))
+    if names:
+        lines.append(
+            "下の一覧からフォルダ名をコピーして target_folder に入力し、再実行して"
+            "ください（全角/半角・前後の空白の違いは自動で吸収します）。"
+        )
+    lines.append(_folder_listing(names))
+    raise OperatorInputError("\n".join(lines))
+
+
+def _seminar_key(tab: str) -> str:
+    """``参加者マスター(<セミナー名>)`` 形式のタブ名から比較用のセミナー名を返す。
+
+    形式外のタブ名・( ) 内が空のタブは空文字。比較は
+    ``normalize_name_for_match``（NFKC + 全空白除去）後に行い、全角/半角・
+    空白の表記揺れ（例: タブ側 ``新人育成塾２０２６`` とフォルダ側
+    ``新人育成塾2026``）で名寄せを外さない（P-009 と同じ方針）。
+    """
+    if not (tab.startswith(_MASTER_TAB_PREFIX) and tab.endswith(_MASTER_TAB_SUFFIX)):
+        return ""
+    return normalize_name_for_match(
+        tab[len(_MASTER_TAB_PREFIX):-len(_MASTER_TAB_SUFFIX)]
+    )
+
+
+def _matching_master_tabs(folder_name: str, tab_names: list[str]) -> list[str]:
+    """セミナー名がフォルダ名に含まれるタブを、採用の優先順に返す。
+
+    優先順は ( ) 内の長い順（より具体的なセミナー名を優先）、同じ長さなら
+    文字列順で後のもの（決定論的。再走しても同じ結果）。正規化後に同じ
+    セミナー名になるタブ（同一セミナーの表記揺れ）は後勝ち。
+    """
+    normalized_folder = normalize_name_for_match(folder_name)
+    seminar_to_tab: dict[str, str] = {}
+    for tab in tab_names:
+        seminar = _seminar_key(tab)
+        if seminar:
+            seminar_to_tab[seminar] = tab
+    matched = [s for s in seminar_to_tab if s in normalized_folder]
+    matched.sort(key=lambda s: (len(s), s), reverse=True)
+    return [seminar_to_tab[s] for s in matched]
+
+
 def resolve_master_sheet_name(
     target_folder_name: str,
-    available_master_tabs: list[str],
+    tab_counts: dict[str, int],
 ) -> str:
-    """target_folder 名から、参照すべき参加者マスタータブ名を解決する。
+    """target_folder 名から、参照すべき参加者マスタータブ名を解決する（純関数）。
 
     スプレッドシート上に既存の ``参加者マスター(<セミナー名>)`` 形式タブが
     複数ある運用で、入力フォルダ名がそのセミナー名を**含む**場合に対応する
-    マスタータブへ自動的に振り向ける（ユーザー方針: 例えばタブ
-    ``参加者マスター(新人育成塾)`` があり、Drive 入力フォルダが
-    ``新人育成塾_2026_Q1`` のように同じセミナー名を含む全フォルダで
-    そのマスタータブを参照する）。
+    マスタータブへ自動的に振り向ける（例: タブ ``参加者マスター(新人育成塾)``
+    があり、Drive 入力フォルダが ``新人育成塾_2026_Q1`` のように同じセミナー
+    名を含む全フォルダでそのマスタータブを参照する）。
 
     Args:
         target_folder_name: Drive 上の入力フォルダ名（``DiscoveredContext.target_folder_name``）。
-        available_master_tabs: スプレッドシートに既存の ``参加者マスター(...)``
-            形式のタブ名リスト（``sheets_client.list_master_sheet_tabs`` の戻り値）。
+        tab_counts: ``{タブ名: 参加者件数}``（``sheets_client.list_master_sheet_tabs``
+            の戻り値）。
 
     Returns:
-        マッチしたマスタータブ名。マッチしなければ
-        ``参加者マスター(<target_folder_name>)`` を返す（既存挙動と同じ。
-        この場合タブが実在しなければ ``run_common.require_non_empty_master`` の
-        ``master_sheet_strict=True`` で HARD FAIL する）。
+        マッチしたマスタータブ名（実在し、参加者が 1 件以上ある）。
+
+    Raises:
+        MasterSheetEmptyError: マッチするタブが無い、または最長一致のタブが
+            0 件。0 件のときに短い一致へ黙って切り替えることはしない（別の期・
+            別セミナーの名簿である可能性があるため）。メッセージには既存タブの
+            一覧と対処方法を含める。
 
     マッチ判定:
         - ``参加者マスター(`` と ``)`` を取り除いた中身（セミナー名）が
-          ``target_folder_name`` に部分一致する。比較は
-          ``normalize_name_for_match``（NFKC + 全空白除去）後に行い、
-          全角/半角・空白の表記揺れ（例: タブ側 ``新人育成塾２０２６`` と
-          フォルダ側 ``新人育成塾2026``）で名寄せミス → 意図しない HARD FAIL
-          にならないようにする（P-009 と同じ方針）。返すタブ名は元の表記。
+          ``target_folder_name`` に部分一致する（``_seminar_key`` で正規化して比較）。
+          返すタブ名は元の表記。
         - 複数マッチした場合は **最長一致** を採用（より具体的なセミナー名を優先）。
-        - 順序の安定性のため、長さが同じならアルファベット順で最後のものを返す
-          （決定論的、再走でも同じ結果になる）。
+        - 長さが同じなら文字列順で最後のもの（決定論的）。
     """
-    normalized_folder = normalize_name_for_match(target_folder_name)
+    matches = _matching_master_tabs(target_folder_name, list(tab_counts))
+    if matches and tab_counts[matches[0]] > 0:
+        return matches[0]
+    raise MasterSheetEmptyError(
+        _format_master_error(target_folder_name, tab_counts, matches)
+    )
 
-    # 正規化済みセミナー名 → 元のタブ名。正規化後に衝突する場合（実運用上は
-    # 同一セミナーの表記揺れタブ）は後勝ちでよい（どちらも同じセミナー）。
-    seminar_to_tab: dict[str, str] = {}
-    for tab in available_master_tabs:
-        if not (tab.startswith("参加者マスター(") and tab.endswith(")")):
-            continue
-        seminar_name = normalize_name_for_match(
-            tab[len("参加者マスター("):-len(")")].strip()
+
+def _format_master_error(
+    folder_name: str,
+    tab_counts: dict[str, int],
+    matches: list[str],
+) -> str:
+    """参加者マスタータブが使えないときの運用者向けメッセージ（純関数）。
+
+    ``matches`` は ``_matching_master_tabs`` の結果（先頭が採用候補 = 空のタブ）。
+    既存タブを全件、名前が近い順に件数つきで並べ、空の一致タブ・名前が最も
+    近いタブに注記をつける。
+    """
+    folder_key = normalize_name_for_match(folder_name)
+    empty_match = matches[0] if matches else ""
+    next_match = matches[1] if len(matches) > 1 else ""
+
+    def similarity(tab: str) -> float:
+        return difflib.SequenceMatcher(None, folder_key, _seminar_key(tab)).ratio()
+
+    def is_similar(tab: str) -> bool:
+        seminar = _seminar_key(tab)
+        return bool(seminar) and (
+            similarity(tab) >= 0.6 or seminar in folder_key or folder_key in seminar
         )
-        if seminar_name:
-            seminar_to_tab[seminar_name] = tab
 
-    matched = [
-        name for name in seminar_to_tab
-        if name in normalized_folder
+    ordered = sorted(tab_counts, key=lambda t: (-similarity(t), t))
+
+    if empty_match:
+        lines = [
+            f"入力フォルダ「{folder_name}」に対応する参加者マスタータブ"
+            f"「{empty_match}」に、参加者が 1 件も入力されていません。"
+        ]
+    else:
+        lines = [
+            f"入力フォルダ「{folder_name}」に対応する参加者マスタータブがありません。"
+        ]
+    lines += [
+        "Drive・スプレッドシートには何も書き込まずに停止しました。",
+        "",
+        "使われるタブの決まり: タブ名「参加者マスター(…)」の半角 ( ) 内の"
+        "セミナー名が、入力フォルダ名に含まれていること（全角/半角・空白の違いは"
+        "無視。複数あてはまるときは ( ) 内が最も長いタブ）。",
+        "",
     ]
-    if not matched:
-        return f"参加者マスター({target_folder_name})"
 
-    # 最長一致を採用。同長は文字列順で安定化。
-    best = max(matched, key=lambda n: (len(n), n))
-    return seminar_to_tab[best]
+    if ordered:
+        lines.append("スプレッドシートにある参加者マスタータブ（名前が近い順）:")
+        closest_marked = False
+        for tab in ordered:
+            line = f"- {tab} … {tab_counts[tab]}件"
+            if tab == empty_match:
+                after_delete = (
+                    f"削除すると「{next_match}」（{tab_counts[next_match]}件）が"
+                    f"使われます"
+                    if next_match else "削除すると、あてはまるタブはなくなります"
+                )
+                line += (
+                    f" ← 一致したが空（不要なら削除、使うなら参加者を入力）。"
+                    f"{after_delete}"
+                )
+            elif not closest_marked and tab_counts[tab] > 0 and is_similar(tab):
+                line += " ← 名前が最も近いタブ（別セミナーの名簿なら流用しないこと）"
+                closest_marked = True
+            lines.append(line)
+    else:
+        lines.append(
+            "スプレッドシートに参加者マスタータブ（「参加者マスター(…)」という"
+            "名前のタブ）が 1 つもありません。"
+        )
+
+    reversed_match = next(
+        (t for t in ordered if folder_key and folder_key in _seminar_key(t)
+         and t not in matches),
+        "",
+    )
+    if reversed_match:
+        lines += [
+            "",
+            f"ヒント: 入力フォルダ名「{folder_name}」は「{reversed_match}」の"
+            f" ( ) 内に含まれていますが、向きが逆です（( ) 内の文字がフォルダ名に"
+            f"含まれている必要があります）。",
+        ]
+
+    new_tab = f"{_MASTER_TAB_PREFIX}{folder_name}{_MASTER_TAB_SUFFIX}"
+    create_step = (
+        f"新しいタブ「{new_tab}」を作り（かっこは半角。( ) 内は入力フォルダ名に"
+        f"含まれる文字にします）、1 行目に見出し「{_MASTER_HEADER_TEXT}」、2 行目"
+        f"以降に参加者を入力する"
+    )
+    rerun = (
+        f"同じ target_folder「{folder_name}」で再実行してください。"
+        f"フォルダ名を変える必要はありません。"
+    )
+    lines.append("")
+    if empty_match:
+        lines += [
+            f"対処: 次のどちらかを行ってから、{rerun}",
+            f"- 「{empty_match}」の 2 行目以降に参加者を入力する",
+            f"- {create_step}",
+        ]
+    else:
+        lines.append(f"対処: {create_step}。その後、{rerun}")
+    return "\n".join(lines)
 
 
 def list_target_folder_names(

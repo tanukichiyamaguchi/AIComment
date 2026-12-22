@@ -14,27 +14,37 @@ step 分割）だけを持つ。
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
+import contextlib
 import logging
 
+# 例外クラスは直接 import する（P-024: テストでモジュールがモックされても
+# except 節が壊れないよう、モジュール属性経由で参照しない）。
+from google.auth.exceptions import RefreshError
+
 from src import config
+from src.comment_generator import PermanentRunFailureError
+from src.errors import OperatorError, OperatorInputError, missing_secret_message
+from src.errors import report_fatal_error, report_warning
 from src.utils import extract_management_number, is_attachment_filename, setup_logging
 from src.utils import mask_name, normalize_name_for_match
 
 
-class MasterSheetEmptyError(RuntimeError):
-    """target_folder モードで参加者マスタータブが不在 / 0 件のとき送出する。
+class MasterSheetEmptyError(OperatorError, RuntimeError):
+    """target_folder モードで参加者マスタータブが無い / 0 件のとき送出する。
 
     自動検出モード（``RunConfig.master_sheet_strict=True``）は「セミナーごとに
     1 タブ」を前提とするため、対象セミナーのマスタータブが未準備のままだと
     Gmail 下書きが全件宛先空・医院名フォルダが AI 抽出値で作成、といった
-    リカバリ困難な事故になる（2026-05-29 撤回の F-09 と同じ症状）。空タブの
-    まま処理を進めないよう、PDF 処理ループに入る前に即停止する。
+    リカバリ困難な事故になる（2026-05-29 撤回の F-09 と同じ症状）。
 
-    呼び出し側（main.run / batch_main.step1_prepare_items /
-    batch_main._process_results_and_create_pdfs）は本例外を捕捉して
-    「中止」マーカーを追記してから再送出し、GHA ジョブを非ゼロ終了させる。
+    主な検知点は ``discover.resolve_context`` の事前チェック（読み取りのみ、
+    Drive・スプレッドシートへの最初の書き込みより前）。``require_non_empty_master``
+    は実行中にタブが削除 / 空にされたケースの保険。どちらも「中止」マーカー等は
+    書かず、エントリポイントの ``fatal_errors_reported`` が GitHub の実行画面に
+    理由を表示してジョブを失敗終了させる。
     """
 
 
@@ -44,8 +54,10 @@ def require_non_empty_master(
     strict: bool,
     logger: logging.Logger,
 ) -> None:
-    """target_folder モードでマスターが空ならログ + 例外。それ以外は何もしない。
+    """target_folder モードでマスターが空なら ``MasterSheetEmptyError``。
 
+    タブの有無・件数は実行開始時の事前チェック（``discover.resolve_context``）で
+    確認済みのため、ここで空になるのは実行中にタブが削除 / 空にされた場合だけ。
     ``strict`` が False（プロファイルモード）のときは、過去通り空でも処理を
     続行する（WARNING は ``sheets_client._ensure_master_sheet`` が出す）。
     """
@@ -53,15 +65,107 @@ def require_non_empty_master(
         return
     if records:
         return
-    logger.error(
-        f"参加者マスタータブ '{sheet_name}' が不在または 0 件です。"
-        f"セミナー名（= 入力フォルダ名）と一致するタブを準備して再実行して"
-        f"ください（例: 入力フォルダ '新人育成塾' なら "
-        f"タブ '参加者マスター(新人育成塾)' に参加者行を投入）。"
-        f"準備しないまま実行すると Gmail 下書きが全件宛先空になり、"
-        f"医院名フォルダも AI 抽出値で作成されてしまうため即停止します。"
+    raise MasterSheetEmptyError(
+        f"参加者マスタータブ「{sheet_name}」を読み込めません（実行中にタブが"
+        f"削除されたか、参加者が 0 件になりました）。スプレッドシートのタブと"
+        f"参加者の行を確認してから、同じ target_folder で再実行してください。"
     )
-    raise MasterSheetEmptyError(sheet_name)
+
+
+def require_anthropic_api_key() -> None:
+    """``ANTHROPIC_API_KEY`` が未設定なら、Drive/Sheets に触れる前に停止する。
+
+    PDF ごとのループ内で初めて失敗すると 1 件ずつのエラーとして握られ、
+    「全件エラーの緑ラン」になるため、実行の入口で確認する。
+    """
+    if not config.ANTHROPIC_API_KEY:
+        raise OperatorInputError(missing_secret_message("ANTHROPIC_API_KEY"))
+
+
+def report_no_input_pdfs(input_folder_name: str, logger: logging.Logger) -> None:
+    """入力フォルダに PDF が 1 件も無いことを警告する（実行自体は正常終了）。"""
+    where = f"入力フォルダ「{input_folder_name}」" if input_folder_name else "入力フォルダ"
+    report_warning(
+        "入力フォルダに PDF がありません",
+        f"{where}に PDF が 0 件でした。PDF をアップロードしてから実行してください"
+        f"（サブフォルダ内の PDF は対象外です）。",
+        logger,
+    )
+
+
+def _first_line(exc: BaseException, limit: int = 300) -> str:
+    """例外メッセージの 1 行目（最大 ``limit`` 文字）。"""
+    lines = str(exc).strip().splitlines()
+    return lines[0][:limit] if lines else ""
+
+
+@contextlib.contextmanager
+def fatal_errors_reported() -> Iterator[None]:
+    """エントリポイント（``main()``）用: 停止理由を GitHub の実行画面に表示する。
+
+    - 運用者が直せる既知の停止（``OperatorError`` / Anthropic の残高・認証
+      エラー / Google トークン失効）: 対処方法をアノテーション（実行画面上部の
+      赤い枠）と実行サマリーに出し、Traceback なしで終了コード 1。
+    - それ以外（コードのバグ等）: 例外名だけを表示して、そのまま再送出する
+      （Traceback と終了コード 1 は従来どおり）。
+    - ``KeyboardInterrupt`` / ``SystemExit`` は素通しする。
+
+    ``run()`` 自体は従来どおり生の例外を送出する（テスト・ノートブックからの
+    呼び出しに影響しない）。
+    """
+    try:
+        yield
+    except OperatorError as e:
+        report_fatal_error(
+            "実行を中止しました（入力・設定の確認が必要です）",
+            str(e), setup_logging(),
+        )
+        raise SystemExit(1) from None
+    except PermanentRunFailureError as e:
+        # main.run は Google トークン失効も PermanentRunFailureError に包んで
+        # 送出する（``__cause__`` に元の RefreshError を持つ）。
+        if isinstance(e.__cause__, RefreshError):
+            _report_google_auth_failure(e.__cause__)
+        else:
+            guide = (
+                "AI（Anthropic API）のクレジット残高不足、または ANTHROPIC_API_KEY"
+                "（GitHub Secret）の認証・権限エラーです。管理者に残高と API キーの"
+                "確認を依頼してください。出力一覧シートに記録済みの分は処理済みの"
+                "まま残るため、対処後に同じ設定で再実行すると続きから処理されます。"
+            )
+            report_fatal_error(
+                "AI の残高不足または認証エラーで停止しました",
+                f"{guide}\n詳細: {_first_line(e)}", setup_logging(),
+                summary=guide,
+            )
+        raise SystemExit(1) from None
+    except RefreshError as e:
+        _report_google_auth_failure(e)
+        raise SystemExit(1) from None
+    except Exception as e:
+        name = type(e).__name__
+        report_fatal_error(
+            "想定外のエラーで停止しました（開発担当に連絡してください）",
+            f"{name}: {_first_line(e)}", setup_logging(),
+            summary=f"{name}（詳細はジョブログの Traceback を開発担当に共有してください）",
+        )
+        raise
+
+
+def _report_google_auth_failure(e: BaseException) -> None:
+    guide = (
+        "Google の認証トークン（GOOGLE_OAUTH_TOKEN_JSON、GitHub Secret）が"
+        "失効または取り消されています。管理者にトークンの再発行を依頼して"
+        "ください（手順: README「GOOGLE_OAUTH_TOKEN_JSON の取得手順」/ "
+        "scripts/generate_oauth_token.py）。出力一覧シートに記録済みの分は"
+        "処理済みのまま残るため、再発行後に同じ設定で再実行すると続きから"
+        "処理されます。"
+    )
+    report_fatal_error(
+        "Google の認証が切れたため停止しました",
+        f"{guide}\n詳細: {_first_line(e)}", setup_logging(),
+        summary=guide,
+    )
 
 
 def split_main_and_attachments(

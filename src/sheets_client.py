@@ -1019,18 +1019,36 @@ def _levenshtein_distance(a: str, a_other: str) -> int:
     return previous[-1]
 
 
+def _a1(sheet_name: str) -> str:
+    """A1 記法の範囲指定用にタブ名を単一引用符で囲む（内部の ``'`` は ``''``）。"""
+    return "'" + sheet_name.replace("'", "''") + "'"
+
+
+def _is_master_record_row(row: list[Any]) -> bool:
+    """参加者マスターの 1 行がレコードか（管理番号・医院名のどちらかが空白以外）。
+
+    ``read_master_records`` の読み飛ばし規則と ``list_master_sheet_tabs`` の
+    件数計算で共有する（両者の件数が食い違わないように）。
+    """
+    return any((cell or "").strip() for cell in row[:2])
+
+
 def list_master_sheet_tabs(
     spreadsheet_id: str | None = None,
-) -> list[str]:
-    """スプレッドシートのタブ名から ``参加者マスター(...)`` 形式のものを全列挙する。
+) -> dict[str, int]:
+    """``参加者マスター(...)`` 形式のタブを全列挙し、各タブの参加者件数を返す。
 
-    target_folder モードでセミナー名の名寄せ（フォルダ名がセミナー名を含む場合に
-    対応するマスタータブを参照する）に使う。タブ名の一致判定は呼び出し側で行うため、
-    本関数は形式マッチした生のタブ名リストを返すだけ。
+    target_folder モードの事前チェック（``discover.resolve_context``）で、
+    どのマスタータブを使うか・それが空でないかを **書き込み前に** 判定するのに
+    使う。タブ名の一致判定は呼び出し側で行う。読み取り専用（タブの作成や
+    ヘッダーの書き込みは一切しない）。
+
+    件数は 2 行目以降で A 列（管理番号）か B 列（医院名）が空白以外の行数
+    （``read_master_records`` が読み込むレコード数と同じ規則）。全タブ分を
+    ``values().batchGet`` 1 回で取得する。
 
     Returns:
-        ``"参加者マスター("`` で始まり ``")"`` で終わるタブ名のリスト（API 戻り順）。
-        該当タブが無ければ空リスト。
+        ``{タブ名: 件数}``（API 戻り順）。該当タブが無ければ空 dict。
     """
     spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
     if not spreadsheet_id:
@@ -1041,15 +1059,31 @@ def list_master_sheet_tabs(
         spreadsheetId=spreadsheet_id,
     ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
     titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
-    matched = [
+    tabs = [
         t for t in titles
         if t.startswith("参加者マスター(") and t.endswith(")")
     ]
+
+    counts: dict[str, int] = {}
+    if tabs:
+        response = service.spreadsheets().values().batchGet(
+            spreadsheetId=spreadsheet_id,
+            ranges=[f"{_a1(t)}!A2:B" for t in tabs],
+        ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        # valueRanges は ranges と同じ順序で 1 対 1 に返る（API 仕様）。
+        for tab, value_range in zip(
+            tabs, response.get("valueRanges", []), strict=True,
+        ):
+            counts[tab] = sum(
+                1 for row in value_range.get("values", [])
+                if _is_master_record_row(row)
+            )
+
+    listing = ", ".join(f"{t}={n}件" for t, n in counts.items()) or "なし"
     logger.info(
-        f"Sheets: 参加者マスタータブ候補 {len(matched)} 件を検出 "
-        f"(spreadsheet={spreadsheet_id})"
+        f"Sheets: 参加者マスタータブ候補 {len(counts)} 件: {listing}"
     )
-    return matched
+    return counts
 
 
 def _ensure_master_sheet(
@@ -1081,8 +1115,8 @@ def _ensure_master_sheet(
 
 
 # 参加者マスターのプロセス内キャッシュ（key = (spreadsheet_id, sheet_name)）。
-# batch モードは strict ガード（step1）と step4 で同じタブを 2 回読む。
-# 「同一ラン内でマスターは不変」という既存前提（Step4 docstring の
+# batch モードは未回収バッチの回収（resume）と通常フローの step4 で同じタブを
+# 2 回読み得る。「同一ラン内でマスターは不変」という既存前提（Step4 docstring の
 # 「スナップショット」・``find_or_create_clinic_folder`` のコメント）に従い
 # メモ化する。1 ラン = 1 プロセスなので staleness は問題にならない。
 _MASTER_CACHE: dict[tuple[str, str], list["MasterRecord"]] = {}
@@ -1096,21 +1130,26 @@ def reset_master_records_cache() -> None:
 def read_master_records(
     spreadsheet_id: str | None = None,
     sheet_name: str | None = None,
+    *,
+    create_if_missing: bool = True,
 ) -> list[MasterRecord]:
     """参加者マスターシートを全件読み取る（プロセス内メモ化つき）。
 
-    シートが存在しなければ自動作成（ヘッダーのみ書き込む）して空リストを返す。
+    シートが存在しなければ自動作成（ヘッダーのみ書き込む）して空リストを返す
+    （``create_if_missing=False`` のときは作成せず WARNING を出して空リスト）。
     形式不正のメール (``_validate_email`` で False) は警告して空扱い、行自体は
     残す（医院名 lookup には使えるため）。医院管理番号も医院名も両方空の行は
     空行として読み飛ばす。
 
     同一プロセス内の 2 回目以降はキャッシュを返す（同一ラン内でマスターは
-    不変というスナップショット前提。batch の step1 strict ガード + step4 の
-    二重読みを 1 読みに削減する）。
+    不変というスナップショット前提）。
 
     Args:
         spreadsheet_id: スプレッドシート ID。省略時は ``config.SPREADSHEET_ID``。
         sheet_name: タブ名。省略時は ``MASTER_SHEET_NAME``。
+        create_if_missing: False ならタブを自動作成しない（読み取り専用）。
+            target_folder モードは、空タブを作ると後の名寄せで誤って選ばれる
+            ため False で呼ぶ。プロファイルモードは従来どおり True。
 
     Returns:
         全行を ``MasterRecord`` のリストで返す。空行はスキップ。
@@ -1126,7 +1165,19 @@ def read_master_records(
         return cached
 
     service = _cached_sheets_service()
-    was_created = _ensure_master_sheet(service, spreadsheet_id, sheet_name)
+    if create_if_missing:
+        _ensure_master_sheet(service, spreadsheet_id, sheet_name)
+    else:
+        meta = service.spreadsheets().get(
+            spreadsheetId=spreadsheet_id,
+        ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+        titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+        if sheet_name not in titles:
+            logger.warning(
+                f"Sheets: 参加者マスタータブ '{sheet_name}' がありません"
+                f"（自動作成はしません）"
+            )
+            return []
 
     result = service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
@@ -1159,7 +1210,7 @@ def read_master_records(
         team = (row[5] or "").strip()
 
         # 管理番号も医院名も両方空の行は無視（空行 / コメント行扱い）
-        if not management_number and not clinic_name:
+        if not _is_master_record_row(row):
             continue
 
         if email and not _validate_email(email):

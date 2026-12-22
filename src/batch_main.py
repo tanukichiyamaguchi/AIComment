@@ -48,6 +48,7 @@ from src import discover, drive_client, gmail_client, run_common, sheets_client
 from src import pdf_reader, comment_generator, pdf_creator, pdf_merger
 from src.comment_generator import PermanentRunFailureError
 from src.discover import RunConfig
+from src.errors import OperatorInputError
 from src.profile import ProfileConfig
 from src.sheets_client import MasterRecord
 
@@ -334,29 +335,19 @@ def step1_prepare(
     logger = setup_logging()
     logger.info("=== Step 1: 準備 ===")
 
-    # target_folder モード（``master_sheet_strict=True``）では、参加者マスター
-    # タブの不在 / 0 件を Anthropic Batch API への投入前に検知して即停止する。
-    # 投入後に Step4 で気付いた場合、submit 済み分の Anthropic 利用料金は無駄
-    # になるため、可能な限り早期に弾く。``ProfileConfig`` は ``master_sheet_strict``
-    # を持たないので getattr で fallback（後方互換）。
-    if getattr(profile, "master_sheet_strict", False):
-        master_records = sheets_client.read_master_records(
-            sheet_name=profile.master_sheet_name,
-        )
-        try:
-            run_common.require_non_empty_master(
-                master_records, profile.master_sheet_name, True, logger,
-            )
-        except run_common.MasterSheetEmptyError:
-            run_common.append_completion_marker_safe(
-                sheets_client, profile.output_sheet_name,
-                f"中止（参加者マスタータブ未準備: '{profile.master_sheet_name}'）",
-                logger,
-            )
-            raise
+    # target_folder モードの参加者マスタータブ（有無・件数）は、
+    # ``discover.resolve_run_config`` の事前チェックで Batch API 投入前・最初の
+    # 書き込み前に確認済み（--step submit / 未回収バッチの回収も同じ経路を通る）。
 
     pdf_files = drive_client.list_pdfs(folder_id=profile.input_folder_id)
     logger.info(f"PDF一覧: {len(pdf_files)}件")
+    if not pdf_files:
+        # 入力フォルダが空: 警告を出し、以降は空の準備データ（batch_prep.json
+        # 等）を書いて 0 件で返す（前回の準備データが残って誤投入されるのを
+        # 防ぐ）。完了マーカーやシートタブは作らない。
+        run_common.report_no_input_pdfs(
+            getattr(profile, "input_folder_name", ""), logger,
+        )
 
     # 添付資料は Claude API に投げず、Step4 で出力へコピーするだけなので、
     # メインのバッチ投入経路（items）には含めない。
@@ -659,7 +650,8 @@ def step3_wait_and_get_results(
             2. **更にその上**、本ループでも一過性例外を捕捉して
                ``poll_interval`` 待って continue する。1 関数のリトライ上限を
                超えても、ポーリングそのものは継続できるようにする。
-               ``PermanentRunFailureError`` だけは即 raise（fail-fast、PR #46 と
+               ``PermanentRunFailureError`` と ``anthropic.NotFoundError``
+               （バッチが存在しない）だけは即 raise（fail-fast、PR #46 と
                同じ方針）。``max_wait`` の制限は維持。
 
     Args:
@@ -677,9 +669,11 @@ def step3_wait_and_get_results(
     while elapsed < max_wait:
         try:
             status = comment_generator.get_batch_status(batch_id)
-        except PermanentRunFailureError:
-            # 恒久エラー（残高不足/認証/権限）はリトライ無意味。即 raise して
-            # 呼び出し側 (`run`) がランを停止する（PR #46 / lessons P-024）。
+        except (PermanentRunFailureError, anthropic.NotFoundError):
+            # 恒久エラー（残高不足/認証/権限）と「バッチが存在しない」（404:
+            # batch_id の入力ミス / 29 日の保持期限切れ）は待っても直らない。
+            # 即 raise して呼び出し側に判断させる（PR #46 / lessons P-024。
+            # NotFound は回収時は入力エラー、自動レジュームでは期限切れ扱い）。
             raise
         except Exception as e:
             # 一過性エラーが内側のリトライ上限を超えて漏れてきたケース。
@@ -741,7 +735,16 @@ def _collect_results_for_batches(
         if len(batch_ids) > 1:
             logger.info(f"--- バッチ回収 {idx}/{len(batch_ids)}: {batch_id} ---")
         remaining = max(int(deadline - time.monotonic()), 60)
-        merged.update(step3_wait_and_get_results(batch_id, max_wait=remaining))
+        try:
+            merged.update(step3_wait_and_get_results(batch_id, max_wait=remaining))
+        except anthropic.NotFoundError:
+            raise OperatorInputError(
+                f"バッチ ID「{batch_id}」が Anthropic 側に見つかりません（入力ミス、"
+                f"または投入から29日以上経過して結果が削除済み）。batch_id 欄の値"
+                f"（msgbatch_ で始まる ID）を確認して再実行してください。結果が"
+                f"削除済みの場合は、batch_id を空にして step=all で実行すると、"
+                f"未処理の PDF があらためて投入されます。"
+            ) from None
     if len(batch_ids) > 1:
         _save_results_to_disk(merged)
         logger.info(
@@ -833,27 +836,22 @@ def step4_generate_pdfs(
 
     # 参加者マスターシートを Step4 開始時に 1 回だけ読み込む。医院名の標準化
     # （フォルダ命名・各種シート列）と Gmail 下書きの TO ルックアップを兼ねる
-    # スナップショット。シート未作成なら自動作成（ヘッダーのみ）+ 空リストを
-    # 返す。メイン経路と添付資料経路（``_process_attachments``）で共有する
-    # （毎回読まない）。
+    # スナップショット。プロファイルモードはシート未作成なら自動作成（ヘッダー
+    # のみ）+ 空リスト。target_folder モード（``master_sheet_strict=True``）は
+    # 作成しない。メイン経路と添付資料経路（``_process_attachments``）で共有する
+    # （毎回読まない）。``ProfileConfig`` は ``master_sheet_strict`` を持たない
+    # ので getattr で fallback（後方互換）。
+    master_strict = getattr(profile, "master_sheet_strict", False)
     master_records: list[MasterRecord] = sheets_client.read_master_records(
         sheet_name=profile.master_sheet_name,
+        create_if_missing=not master_strict,
     )
-    # target_folder モード（``master_sheet_strict=True``）で空マスターなら
-    # HARD FAIL（``--step results``/``pdfs`` だけ実行する resume パスで
-    # Step1 の事前チェックを通っていないケースの保険）。
-    if getattr(profile, "master_sheet_strict", False):
-        try:
-            run_common.require_non_empty_master(
-                master_records, profile.master_sheet_name, True, logger,
-            )
-        except run_common.MasterSheetEmptyError:
-            run_common.append_completion_marker_safe(
-                sheets_client, profile.output_sheet_name,
-                f"中止（参加者マスタータブ未準備: '{profile.master_sheet_name}'）",
-                logger,
-            )
-            raise
+    # target_folder モードのタブ有無・件数は resolve_run_config の事前チェックで
+    # 確認済み。ここで空なのは実行中に削除 / 空にされた場合だけ（停止。
+    # マーカー等は書かず、main() が理由を表示する）。
+    run_common.require_non_empty_master(
+        master_records, profile.master_sheet_name, master_strict, logger,
+    )
 
     # Gmail 下書きは Step4 末尾でまとめて作成する（同じメールアドレスを持つ
     # 複数 PDF を 1 通に集約するため）。ループ中は draft_items に蓄積するだけ。
@@ -1433,6 +1431,10 @@ def run(
         )
         return
 
+    # Anthropic を使う step は、API キー未設定なら Drive/Sheets に触れる前に停止。
+    if step in ("all", "prepare", "submit", "results"):
+        run_common.require_anthropic_api_key()
+
     cfg = discover.resolve_run_config(profile_name, target_folder)
     logger.info(cfg.display_name)
 
@@ -1468,11 +1470,12 @@ def run(
 
     # 新規 0 件（全 PDF 処理済み）は増分運用の定常状態。従来はこの後の
     # results ブロックが ``batch_id.txt``（存在しない）を読もうとして
-    # FileNotFoundError で赤ランになっていた。正常終了する。
+    # FileNotFoundError で赤ランになっていた。正常終了する（入力フォルダが
+    # 空のケースも同じ経路。警告は step1 が表示済み）。
     if step == "all" and items is not None and not items:
         logger.info(
             "新規処理対象が 0 件のため、以降のステップをスキップして正常終了"
-            "します（入力フォルダの全 PDF が処理済み）"
+            "します"
         )
         return
 
@@ -1558,15 +1561,19 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    run(
-        batch_mode=not args.no_batch,
-        test_count=args.test_count,
-        batch_id=args.batch_id,
-        step=args.step,
-        profile_name=args.profile,
-        target_folder=args.target_folder,
-        poll_max_minutes=args.poll_max_minutes,
-    )
+    # 停止理由（入力ミス・設定漏れ・残高/認証エラー）を GitHub の実行画面に
+    # 表示する（--no-batch で通常モードへ委譲する場合も含む）。argparse の
+    # 使い方エラー（終了コード 2）はこの外側のまま。
+    with run_common.fatal_errors_reported():
+        run(
+            batch_mode=not args.no_batch,
+            test_count=args.test_count,
+            batch_id=args.batch_id,
+            step=args.step,
+            profile_name=args.profile,
+            target_folder=args.target_folder,
+            poll_max_minutes=args.poll_max_minutes,
+        )
 
 
 if __name__ == "__main__":

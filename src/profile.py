@@ -24,6 +24,7 @@ from typing import Any
 import yaml
 
 from src.config import MASTER_SHEET_NAME
+from src.errors import OperatorError, OperatorInputError
 
 PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
 
@@ -62,6 +63,10 @@ class ProfileConfig:
     master_sheet_name: str = MASTER_SHEET_NAME
 
 
+class ProfileNotFoundError(OperatorError, FileNotFoundError):
+    """指定されたプロファイル名の定義（``profiles/<name>.yaml``）が無い。"""
+
+
 def load_profile(profile_name: str) -> ProfileConfig:
     """プロファイル YAML を読み込み、シークレット参照を解決して ProfileConfig を返す。
 
@@ -69,15 +74,20 @@ def load_profile(profile_name: str) -> ProfileConfig:
         profile_name: ``profiles/<profile_name>.yaml`` に対応する識別子
 
     Raises:
-        FileNotFoundError: プロファイル定義が存在しない
-        ValueError: シークレット参照が環境変数に存在しない、または必須フィールド欠落
+        ProfileNotFoundError: プロファイル定義が存在しない（入力ミス。
+            ``FileNotFoundError`` のサブクラス）
+        OperatorInputError: シークレット参照が環境変数に存在しない
+            （``ValueError`` のサブクラス）
+        ValueError: 必須フィールド欠落など YAML の構造エラー（リポジトリ側の不備）
     """
     path = PROFILES_DIR / f"{profile_name}.yaml"
     if not path.exists():
         available = ", ".join(list_available_profiles())
-        raise FileNotFoundError(
-            f"プロファイル '{profile_name}' が見つかりません。"
-            f"利用可能: {available}"
+        raise ProfileNotFoundError(
+            f"プロファイル「{profile_name}」が見つかりません。profile 欄には"
+            f"次のどれかを入力してください: {available}"
+            f"（フォルダ自動検出で実行する場合は profile を空にして "
+            f"target_folder にフォルダ名を入力）。"
         )
 
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -100,16 +110,16 @@ def load_profile(profile_name: str) -> ProfileConfig:
     output_secret_name = data["output_folder_id_secret"]
     input_id = os.environ.get(input_secret_name, "")
     output_id = os.environ.get(output_secret_name, "")
-    if not input_id:
-        raise ValueError(
-            f"プロファイル '{profile_name}': 環境変数 "
-            f"'{input_secret_name}' が未設定"
-        )
-    if not output_id:
-        raise ValueError(
-            f"プロファイル '{profile_name}': 環境変数 "
-            f"'{output_secret_name}' が未設定"
-        )
+    for secret_name, value in (
+        (input_secret_name, input_id), (output_secret_name, output_id),
+    ):
+        if not value:
+            raise OperatorInputError(
+                f"プロファイル「{profile_name}」に必要な GitHub Secret"
+                f"「{secret_name}」が未設定です。管理者に登録を依頼するか、"
+                f"フォルダ自動検出（target_folder にフォルダ名を入力）で"
+                f"実行してください。"
+            )
 
     # 参加者マスターシート名は YAML で省略可能（必須フィールド外）。
     # 省略時はグローバル既定値 ``MASTER_SHEET_NAME`` を使う。
