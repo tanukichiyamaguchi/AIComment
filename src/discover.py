@@ -24,8 +24,9 @@ INPUT_ROOT 配下のサブフォルダから動的に処理対象を解決し、
     5. 既存処理パイプライン（PDF 取得 → Claude API → コメント PDF 生成
        → 結合 → Drive 保存 → Sheets 追記）を実行
 
-管理番号は採番せず、実践事例 PDF のファイル名先頭（``NNN-NN-N`` 形式）から
-抽出する（``src.utils.extract_management_number`` を参照）。
+管理番号は採番せず、実践事例 PDF のファイル名先頭のコード全体（例 ``256-16-0`` /
+``256-04-03`` / ``256-04-11-0``）から抽出する（``src.utils.extract_management_number``
+を参照）。
 
 後方互換性:
     既存の ``--profile`` モード（``jissen_default`` / ``jissen_2024_q1`` 等）

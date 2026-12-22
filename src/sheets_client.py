@@ -11,11 +11,11 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from googleapiclient.discovery import build
 
-from src.utils import mask_name, normalize_name_for_match
+from src.utils import extract_management_number, mask_name, normalize_name_for_match
 from src.config import (
     GOOGLE_API_NUM_RETRIES,
     GOOGLE_CREDENTIALS_JSON,
@@ -244,9 +244,15 @@ def _validate_email(email: str) -> bool:
     return bool(re.match(pattern, email))
 
 
-_OUTPUT_HEADER = ["管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時"]
+# G 列「元ファイル名」は記録した PDF のファイル名（来歴）。A 列の管理番号が
+# そのファイル名から再現できる行 = 修正後の行、再現できない行（G 列なし・空）
+# = 管理番号を切り詰めて記録していた修正前の行、と見分けるために使う
+# （``get_legacy_management_numbers``）。
+_OUTPUT_HEADER = [
+    "管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時", "元ファイル名",
+]
 
-# 医院フォルダURLシートのヘッダー（3列）。出力一覧シート（6列）とは別タブで、
+# 医院フォルダURLシートのヘッダー（3列）。出力一覧シート（7列）とは別タブで、
 # 医院ごとに 1 行、医院フォルダの Drive URL を記録する。
 _CLINIC_SHEET_HEADER = ["医院番号", "医院名", "医院フォルダURL"]
 
@@ -261,10 +267,11 @@ def _ensure_sheet_with_header(
     spreadsheet_id: str,
     sheet_name: str,
     header: list[str],
+    extend_header: bool = False,
 ) -> bool:
     """指定シートが無ければ作成し、ヘッダー行が空なら書き込む（汎用ヘルパー）。
 
-    出力一覧シート（6列）と医院フォルダURLシート（3列）と参加者マスター
+    出力一覧シート（7列）と医院フォルダURLシート（3列）と参加者マスター
     シート（5列）の 3 種類で使う。ヘッダーの列数は ``header`` の長さから動的に
     決める（A1 から N 列ぶん）。
 
@@ -273,6 +280,9 @@ def _ensure_sheet_with_header(
         spreadsheet_id: スプレッドシートID
         sheet_name: シート名（タブ名）
         header: ヘッダー行（列数はこのリスト長から決まる）
+        extend_header: True のとき、既存のヘッダー行が ``header`` から最後の
+            1 列を除いたもの（列追加前の旧ヘッダー）と **完全に一致** する場合に限り、
+            新しいヘッダー全体を書き込む。運用者が編集したヘッダーには触れない。
 
     Returns:
         本呼び出しでタブを **新規作成** したなら True、既存タブを再利用したなら
@@ -315,14 +325,23 @@ def _ensure_sheet_with_header(
         spreadsheetId=spreadsheet_id,
         range=header_range,
     ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-    if not current.get("values"):
+    current_values = current.get("values")
+    extend = bool(
+        extend_header and current_values and current_values[0] == header[:-1]
+    )
+    if not current_values or extend:
         service.spreadsheets().values().update(
             spreadsheetId=spreadsheet_id,
             range=header_range,
             valueInputOption="RAW",
             body={"values": [header]},
         ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
-        logger.info(f"Sheets: シートのヘッダーを書き込み ({sheet_name})")
+        if extend:
+            logger.info(
+                f"Sheets: シートのヘッダーに「{header[-1]}」列を追加 ({sheet_name})"
+            )
+        else:
+            logger.info(f"Sheets: シートのヘッダーを書き込み ({sheet_name})")
 
     _ENSURED_SHEETS.add(cache_key)
     return was_created
@@ -344,9 +363,12 @@ def _ensure_output_sheet(
     spreadsheet_id: str,
     sheet_name: str,
 ) -> None:
-    """出力一覧シート（6列）が無ければ作成し、ヘッダー行を書き込む。"""
+    """出力一覧シート（7列）が無ければ作成し、ヘッダー行を書き込む。
+
+    修正前の 6 列ヘッダーのままのタブには G 列「元ファイル名」の見出しを足す。
+    """
     _ensure_sheet_with_header(
-        service, spreadsheet_id, sheet_name, _OUTPUT_HEADER
+        service, spreadsheet_id, sheet_name, _OUTPUT_HEADER, extend_header=True
     )
 
 
@@ -427,6 +449,130 @@ def get_processed_management_numbers(
     return processed
 
 
+def get_legacy_management_numbers(
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+) -> set[str]:
+    """出力一覧シートのうち、修正前の形式で記録された行の A 列（管理番号）の集合を返す。
+
+    修正前のコードは管理番号を切り詰めて記録していた（``256-04-03`` を
+    ``256-04-0`` として記録）。修正後の行は G 列「元ファイル名」から A 列の
+    管理番号が再現できる（``extract_management_number(G) == A``）。再現できない
+    行（G 列が空・メモ書き・A 列が切り詰めのまま）を修正前の行とみなす。
+    ``run_common.resolve_processed_keys`` が、こうした行に記録済みの PDF を
+    再処理しないために使う。
+
+    Returns:
+        修正前の行の管理番号の集合。シート未作成なら空集合。
+    """
+    spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
+    if not spreadsheet_id:
+        raise ValueError("SPREADSHEET_IDが設定されていません")
+    sheet_name = sheet_name or OUTPUT_SHEET_NAME
+
+    service = _cached_sheets_service()
+    meta = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id
+    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+    if sheet_name not in existing_titles:
+        return set()
+
+    result = service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"{sheet_name}!A2:G",
+    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    legacy: set[str] = set()
+    for row in result.get("values", []):
+        mgmt = row[0].strip() if row and row[0] else ""
+        source_file_name = row[6].strip() if len(row) > 6 and row[6] else ""
+        if mgmt and extract_management_number(source_file_name) != mgmt:
+            legacy.add(mgmt)
+    logger.info(
+        f"Sheets: 修正前の形式の行の管理番号 {len(legacy)}件を取得 ({sheet_name})"
+    )
+    return legacy
+
+
+class RecordedMains(NamedTuple):
+    """出力一覧シートに記録済みのメイン実践事例の出力先（``get_recorded_main_destinations``）。
+
+    Attributes:
+        exact: 修正後の行（G 列「元ファイル名」から A 列の管理番号が再現できる =
+            その PDF 自身の行）。``{管理番号: (医院名, 個人名)}``。同じ管理番号の
+            行が複数あれば後の行。
+        legacy: 修正前の形式の行（それ以外）。A 列は切り詰めた番号のことがあり
+            （宿題 ``256-04-03`` の行が ``256-04-0``）、別のファイルの行かもしれない。
+            ``{A 列の値: (医院名, 個人名)}``。同じ A 列の行どうしで出力先が
+            食い違えば値は None（出力先を 1 つに決められない）。
+    """
+
+    exact: dict[str, tuple[str, str]]
+    legacy: dict[str, tuple[str, str] | None]
+
+
+def get_recorded_main_destinations(
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+) -> RecordedMains:
+    """出力一覧シートに記録済みのメイン実践事例の出力先（医院名・個人名）を返す。
+
+    過去の実行でメイン（``X-0``）を処理済みで、添付資料（``X-1``…）だけが
+    後から入力フォルダに入ったとき、添付資料をメインと同じ
+    ``<医院>/<個人>/`` フォルダへコピーするために使う
+    （``run_common.resolve_attachment_case``）。
+
+    添付資料の行（D 列が ``【添付資料】`` で始まる）・チーム配布の行
+    （``【チーム配布】``）・管理番号でない A 列（「完了」マーカー等）は除き、
+    残りを G 列「元ファイル名」で修正後の行と修正前の形式の行に分ける
+    （``RecordedMains``）。
+
+    Returns:
+        ``RecordedMains``。シート未作成なら両方とも空。
+    """
+    spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
+    if not spreadsheet_id:
+        raise ValueError("SPREADSHEET_IDが設定されていません")
+    sheet_name = sheet_name or OUTPUT_SHEET_NAME
+
+    service = _cached_sheets_service()
+    meta = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id
+    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    existing_titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+    if sheet_name not in existing_titles:
+        return RecordedMains(exact={}, legacy={})
+
+    result = service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"{sheet_name}!A2:G",
+    ).execute(num_retries=GOOGLE_API_NUM_RETRIES)
+    exact: dict[str, tuple[str, str]] = {}
+    legacy: dict[str, tuple[str, str] | None] = {}
+    for row in result.get("values", []):
+        cells = (list(row) + [""] * 7)[:7]
+        mgmt = (cells[0] or "").strip()
+        sample_name = (cells[3] or "").strip()
+        source_file_name = (cells[6] or "").strip()
+        if not mgmt or extract_management_number(mgmt) != mgmt:
+            continue
+        if sample_name.startswith(("【添付資料】", "【チーム配布】")):
+            continue
+        destination = (cells[1] or "", cells[2] or "")
+        if extract_management_number(source_file_name) == mgmt:
+            exact[mgmt] = destination
+        elif mgmt not in legacy:
+            legacy[mgmt] = destination
+        elif legacy[mgmt] != destination:
+            legacy[mgmt] = None  # 同じ番号の修正前の行どうしで出力先が食い違う
+    ambiguous = sum(1 for value in legacy.values() if value is None)
+    logger.info(
+        f"Sheets: 記録済みメイン実践事例 {len(exact)}件 + 修正前の形式の行の番号 "
+        f"{len(legacy)}件（うち出力先が食い違う番号 {ambiguous}件）を取得 ({sheet_name})"
+    )
+    return RecordedMains(exact=exact, legacy=legacy)
+
+
 def get_recorded_attachment_names(
     spreadsheet_id: str | None = None,
     sheet_name: str | None = None,
@@ -481,8 +627,9 @@ def append_output_record(
     spreadsheet_id: str | None = None,
     sheet_name: str | None = None,
     processed_at: str | None = None,
+    source_file_name: str = "",
 ) -> None:
-    """出力一覧シートに1行追加する（管理番号 / 医院名 / 個人名 / 実践事例名 / Drive URL / 処理日時）。
+    """出力一覧シートに1行追加する（管理番号 / 医院名 / 個人名 / 実践事例名 / Drive URL / 処理日時 / 元ファイル名）。
 
     Args:
         management_number: 管理番号（PDF ファイル名先頭から抽出済み。
@@ -494,6 +641,9 @@ def append_output_record(
         spreadsheet_id: スプレッドシートID（省略時は設定値）
         sheet_name: シート名（省略時は設定値 ``OUTPUT_SHEET_NAME``）
         processed_at: 処理日時文字列（省略時は現在時刻 ISO形式）
+        source_file_name: 元ファイル名（G 列）。管理番号 ``management_number`` を
+            抽出した PDF のファイル名（メイン = その PDF、チーム配布 = 報告者の PDF、
+            添付資料 = その添付資料）。重複判定で修正前の行と見分けるのに使う。
     """
     spreadsheet_id = spreadsheet_id or SPREADSHEET_ID
     if not spreadsheet_id:
@@ -507,7 +657,7 @@ def append_output_record(
     _throttle_sheets_write()
     service.spreadsheets().values().append(
         spreadsheetId=spreadsheet_id,
-        range=f"{sheet_name}!A:F",
+        range=f"{sheet_name}!A:G",
         # RAW: 各値を入力された文字列のまま格納する。USER_ENTERED だと
         # 処理日時 "2026-05-21 14:28:42" が日付シリアル値（46163.23... など）に
         # 変換され、列の書式次第で生の数値が表示されてしまう。
@@ -522,6 +672,7 @@ def append_output_record(
                     sample_name,
                     drive_url,
                     processed_at,
+                    source_file_name,
                 ]
             ]
         },
@@ -1342,14 +1493,14 @@ def lookup_participant_by_management_number(
     records: list[MasterRecord],
     pdf_management_number: str,
 ) -> MasterRecord | None:
-    """PDF の管理番号（``NNN-NN-N``）から参加者マスターの行を引く。
+    """PDF の管理番号（例 ``256-04-11-0``）から参加者マスターの行を引く。
 
     マスターの管理番号は個人単位の ``NNN-NN``（2 セグメント）、PDF の管理番号
-    は提出単位の ``NNN-NN-N``（3 セグメント）。前方一致
+    は提出単位のコード全体。前方一致
     （``pdf_mgmt == master_mgmt`` または ``pdf_mgmt.startswith(master_mgmt + "-")``）
-    で個人行を特定する。添付資料のメイン非依存ルーティング（対応するメイン PDF
-    が同一ラン内で処理されない場合でも、マスターだけで
-    ``(医院番号, 医院名, 個人名)`` を解決する）に使う。
+    で個人行を特定する。チーム事例の報告者の特定（ユーザー確認済みの運用で、
+    チーム事例だけは PDF の ``NNN-NN`` がマスターの個人番号と一致する）に使う。
+    通常の実践事例・添付資料の個人の推定には使わないこと（番号体系が異なる）。
 
     Returns:
         マッチした ``MasterRecord``。複数マッチ時は管理番号が最長の行

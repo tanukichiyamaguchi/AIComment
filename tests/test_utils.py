@@ -8,7 +8,9 @@ from unittest.mock import MagicMock, patch
 from src import utils as utils_mod
 from src.utils import (
     extract_clinic_number,
+    extract_legacy_management_number,
     extract_management_number,
+    main_number_for_attachment,
     is_attachment_filename,
     mask_email,
     normalize_name_for_match,
@@ -137,12 +139,11 @@ class TestNormalizeNameForMatch(unittest.TestCase):
 class TestExtractManagementNumber(unittest.TestCase):
     """PDFファイル名先頭からの管理番号抽出のテスト。
 
-    2 形式に対応する:
-    - 実践事例 PDF: ``NNN-NN-N``（先頭セグメント 3〜5桁 - 数字2 - 数字1、
-      3 セグメント。全体 7〜9 文字）
-    - CDC 医院見学レポート: ``NNN-NN``（3 番目のセグメントが無い 2 セグメント。
-      全体 6〜8 文字）
-    先頭セグメント（= 医院番号）が 3〜5 桁可変。
+    管理番号は先頭のコード全体: ``<3〜5桁>-<2桁>`` に ``-<数字>`` のセグメントが
+    0 個以上続く（例 ``256-16-0`` / ``256-04-03`` / ``256-04-11-0`` /
+    CDC の ``001-01`` / 5 桁医院番号の ``39242-01-0``）。数字の途中で止めた
+    一部は返さず、形が崩れた名前は空文字列。先頭セグメント（= 医院番号）が
+    3〜5 桁可変。
     """
 
     def test_extracts_from_title_directly_after_code(self):
@@ -193,7 +194,7 @@ class TestExtractManagementNumber(unittest.TestCase):
     def test_returns_empty_when_first_group_six_digits(self):
         """先頭グループが 6 桁 ``000001-01-0.pdf`` → 空文字列（6桁は無効）。
 
-        ``^\\d{3,5}-\\d{2}-\\d`` は先頭 5 桁 ``00000`` までしかマッチせず、
+        先頭セグメント ``\\d{3,5}`` は最大 5 桁 ``00000`` までしか取れず、
         その直後にハイフンが必要なところで ``1`` が来るためマッチしない。
         """
         self.assertEqual(extract_management_number("000001-01-0.pdf"), "")
@@ -218,15 +219,15 @@ class TestExtractManagementNumber(unittest.TestCase):
         """中央グループが 1 桁 ``001-1-0.pdf`` → 空文字列。"""
         self.assertEqual(extract_management_number("001-1-0.pdf"), "")
 
-    def test_ignores_trailing_extra_digits(self):
-        """8 文字に合致すれば後続が数字でも先頭8文字のみ返す。
+    def test_reads_multi_digit_segment_in_full(self):
+        """``001-01-09extra.pdf`` → ``001-01-09``（3 番目のセグメントを全部読む）。
 
-        ``001-01-09extra.pdf`` の先頭は ``001-01-0`` がパターンに合致し、
-        9 文字目以降は ``group(0)`` に含まれない。
+        旧ルールは 1 桁だけ読んで ``001-01-0`` に切り詰め、``001-01-08`` 等の
+        別ファイルと同じ管理番号になっていた（処理済みと誤判定される）。
         """
         self.assertEqual(
             extract_management_number("001-01-09extra.pdf"),
-            "001-01-0",
+            "001-01-09",
         )
 
     def test_returns_empty_when_only_partial_pattern(self):
@@ -273,11 +274,78 @@ class TestExtractManagementNumber(unittest.TestCase):
         )
 
 
+    def test_production_shapes(self):
+        """本番のファイル名の形（コード部分）がすべてコード全体で読まれる。"""
+        cases = {
+            "256-16-0【B3】実践事例_医院の取り組み.pdf": "256-16-0",
+            "256-04-03【B3】読書_感想.pdf": "256-04-03",
+            "256-04-08【B3】読書_感想.pdf": "256-04-08",
+            "256-04-11-0【B3】チーム実践_接遇改善.pdf": "256-04-11-0",
+            "256-16-1【添付資料】補足データ.pdf": "256-16-1",
+            "256-04-11-1【添付資料】補足データ.pdf": "256-04-11-1",
+            "39242-01-0【B3】実践事例_取り組み.pdf": "39242-01-0",
+            "39242-01-1【添付資料】補足.pdf": "39242-01-1",
+            "001-01医院見学レポート.pdf": "001-01",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(extract_management_number(name), expected)
+
+    def test_returns_empty_instead_of_prefix_when_digits_run_on(self):
+        """数字の途中で止まる名前 ``001-012….pdf`` は一部（``001-01``）を返さず空文字列。
+
+        一部だけを返すと別ファイルと同じ管理番号になり得るため、管理番号なし
+        スキップ（警告）で目に見えるようにする。
+        """
+        self.assertEqual(extract_management_number("001-012実践事例.pdf"), "")
+        self.assertEqual(extract_management_number("001-01-0-実践.pdf"), "001-01-0")
+
+
+class TestExtractLegacyManagementNumber(unittest.TestCase):
+    """修正前の旧ルール（出力一覧の旧形式の行の解釈専用）のテスト。"""
+
+    def test_truncates_like_the_old_rule(self):
+        """旧ルールは 3 番目のセグメントを 1 桁しか読まない（修正前の A 列の値を再現）。"""
+        cases = {
+            "256-04-03【B3】読書_感想.pdf": "256-04-0",
+            "256-04-08【B3】読書_感想.pdf": "256-04-0",
+            "256-04-11-0【B3】チーム実践_接遇改善.pdf": "256-04-1",
+            "256-16-0【B3】実践事例_取り組み.pdf": "256-16-0",
+            "001-01医院見学レポート.pdf": "001-01",
+            "実践事例.pdf": "",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(extract_legacy_management_number(name), expected)
+
+
+class TestMainNumberForAttachment(unittest.TestCase):
+    """添付資料の管理番号 → メイン実践事例の管理番号（``X-k`` → ``X-0``）のテスト。"""
+
+    def test_replaces_single_digit_last_segment_with_zero(self):
+        cases = {
+            "256-16-1": "256-16-0",
+            "256-16-2": "256-16-0",
+            "256-04-11-1": "256-04-11-0",
+            "39242-01-1": "39242-01-0",
+            "256-16-0": "256-16-0",
+        }
+        for code, expected in cases.items():
+            with self.subTest(code=code):
+                self.assertEqual(main_number_for_attachment(code), expected)
+
+    def test_keeps_codes_that_are_not_x_k(self):
+        """2 セグメント・末尾 2 桁はそのまま返す。"""
+        for code in ("001-01", "256-04-11", "256-04-03"):
+            with self.subTest(code=code):
+                self.assertEqual(main_number_for_attachment(code), code)
+
+
 class TestExtractClinicNumber(unittest.TestCase):
     """PDFファイル名先頭の管理番号からの医院番号抽出のテスト。
 
-    医院番号 = 管理番号 ``NNN-NN-N`` の先頭セグメント（最初のハイフンより前、
-    3〜5 桁）。例: ``001-01-0実践事例.pdf`` → ``001``。
+    医院番号 = 管理番号の先頭セグメント（最初のハイフンより前、3〜5 桁）。
+    例: ``001-01-0実践事例.pdf`` → ``001``。
     """
 
     def test_extracts_three_digit_clinic_number(self):
@@ -334,6 +402,15 @@ class TestExtractClinicNumber(unittest.TestCase):
         ないためマッチせず空文字列を返す。
         """
         self.assertEqual(extract_clinic_number(1234567), "")  # type: ignore[arg-type]
+
+    def test_extracts_from_four_segment_name(self):
+        """4 セグメントのチーム実践 ``256-04-11-0….pdf`` → ``256``。"""
+        self.assertEqual(
+            extract_clinic_number("256-04-11-0【B3】チーム実践_接遇改善.pdf"), "256"
+        )
+        self.assertEqual(
+            extract_clinic_number("256-04-11-1【添付資料】補足.pdf"), "256"
+        )
 
     def test_clinic_number_matches_management_number_prefix(self):
         """医院番号は管理番号の先頭ハイフンより前の部分と一致する。"""

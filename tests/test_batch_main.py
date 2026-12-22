@@ -24,6 +24,7 @@ from src.config import LOGS_DIR
 from src.discover import DiscoveredContext
 from src.errors import OperatorInputError
 from src.profile import ProfileConfig
+from src.sheets_client import RecordedMains
 
 
 def _make_profile(**overrides) -> ProfileConfig:
@@ -83,6 +84,11 @@ def _install_step4_mocks(mock_drive, mock_merger, mock_sheets=None) -> None:
         mock_sheets.read_master_records.return_value = []
         mock_sheets.lookup_clinic_name.return_value = ""
         mock_sheets.lookup_email_by_clinic_and_person.return_value = ""
+        # 既定: 出力一覧に記録済みのメイン・修正前の形式の行は無し
+        mock_sheets.get_recorded_main_destinations.return_value = (
+            RecordedMains(exact={}, legacy={})
+        )
+        mock_sheets.get_legacy_management_numbers.return_value = set()
 
 
 class TestArgparseProfile(unittest.TestCase):
@@ -307,7 +313,7 @@ class TestStep4UsesProfile(unittest.TestCase):
     def test_step4_management_number_extracted_from_filename(
         self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
     ):
-        """管理番号は ``pdf_file_name`` 先頭（NNN-NN-N）から抽出され、自動採番しない。"""
+        """管理番号は ``pdf_file_name`` 先頭のコード全体から抽出され、自動採番しない。"""
         profile = _make_profile()
         _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
 
@@ -333,7 +339,7 @@ class TestStep4UsesProfile(unittest.TestCase):
     def test_step4_unextractable_filename_yields_empty_with_warning(
         self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
     ):
-        """先頭が NNN-NN-N でないファイルは管理番号が空文字列になり warning が出る。"""
+        """先頭が管理番号でないファイルは管理番号が空文字列になり warning が出る。"""
         profile = _make_profile()
         _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
 
@@ -676,7 +682,7 @@ class TestStep1AttachmentClassification(unittest.TestCase):
         batch_attachments.json に保存される。"""
         mock_drive.list_pdfs.return_value = [
             {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-            {"id": "id_att", "name": "001-01-0【添付資料】補足.pdf"},
+            {"id": "id_att", "name": "001-01-1【添付資料】補足.pdf"},
         ]
         mock_sheets.get_processed_management_numbers.return_value = set()
         _install_step1_mocks(mock_drive, mock_reader)
@@ -693,8 +699,8 @@ class TestStep1AttachmentClassification(unittest.TestCase):
         records = json.loads(self._att_file.read_text())
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["file_id"], "id_att")
-        self.assertEqual(records[0]["file_name"], "001-01-0【添付資料】補足.pdf")
-        self.assertEqual(records[0]["management_number"], "001-01-0")
+        self.assertEqual(records[0]["file_name"], "001-01-1【添付資料】補足.pdf")
+        self.assertEqual(records[0]["management_number"], "001-01-1")
 
     @patch("src.batch_main.pdf_reader")
     @patch("src.batch_main.sheets_client")
@@ -709,11 +715,11 @@ class TestStep1AttachmentClassification(unittest.TestCase):
         処理後に添付だけ後から追加されたケースの恒久ロスト防止）。
         """
         mock_drive.list_pdfs.return_value = [
-            {"id": "id_att", "name": "001-01-0【添付資料】補足.pdf"},
+            {"id": "id_att", "name": "001-01-1【添付資料】補足.pdf"},
         ]
         mock_sheets.get_processed_management_numbers.return_value = {"001-01-0"}
         mock_sheets.get_recorded_attachment_names.return_value = {
-            "【添付資料】001-01-0【添付資料】補足.pdf",
+            "【添付資料】001-01-1【添付資料】補足.pdf",
         }
         _install_step1_mocks(mock_drive, mock_reader)
         profile = _make_profile()
@@ -735,7 +741,7 @@ class TestStep1AttachmentClassification(unittest.TestCase):
         添付コピー前のクラッシュ再実行、のどちらでも添付資料を取りこぼさない。
         """
         mock_drive.list_pdfs.return_value = [
-            {"id": "id_att", "name": "001-01-0【添付資料】補足.pdf"},
+            {"id": "id_att", "name": "001-01-1【添付資料】補足.pdf"},
         ]
         mock_sheets.get_processed_management_numbers.return_value = {"001-01-0"}
         mock_sheets.get_recorded_attachment_names.return_value = set()
@@ -747,6 +753,46 @@ class TestStep1AttachmentClassification(unittest.TestCase):
         records = json.loads(self._att_file.read_text())
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["file_id"], "id_att")
+
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.drive_client")
+    def test_records_pre_fix_row_trust_per_attachment(
+        self, mock_drive, mock_sheets, mock_reader,
+    ):
+        """添付資料ごとに、修正前の形式の行をメイン X-0 の行として信用してよいかを保存する。
+
+        入力フォルダのメイン全件から決める（処理済みでスキップしたメインも数える）:
+        X-0 が無い → main_not_in_input、同じ短い番号のメインが他にもある →
+        main_shares_number、それ以外 → trusted。
+        """
+        mock_drive.list_pdfs.return_value = [
+            {"id": "m1", "name": "256-16-0【B3】実践事例_医院の取り組み.pdf"},
+            {"id": "m2", "name": "256-04-11-0【B3】チーム実践_接遇改善.pdf"},
+            {"id": "m3", "name": "260-01-01【B2】パートナー_感想.pdf"},
+            {"id": "m4", "name": "145-01-0【B3】実践事例_取り組み.pdf"},
+            {"id": "m5", "name": "145-01-07【B3】医院見学_感想.pdf"},
+            {"id": "a1", "name": "256-16-1【添付資料】補足データ.pdf"},
+            {"id": "a2", "name": "256-04-11-1【添付資料】議事録.pdf"},
+            {"id": "a3", "name": "260-01-1【添付資料】実践事例①_結果.pdf"},
+            {"id": "a4", "name": "145-01-1【添付資料】補足データ.pdf"},
+        ]
+        mock_sheets.get_processed_management_numbers.return_value = {"256-16-0"}
+        mock_sheets.get_recorded_attachment_names.return_value = set()
+        _install_step1_mocks(mock_drive, mock_reader)
+
+        batch_main.step1_prepare(_make_profile(), test_count=0)
+
+        records = json.loads(self._att_file.read_text())
+        self.assertEqual(
+            {r["management_number"]: r["pre_fix_row_trust"] for r in records},
+            {
+                "256-16-1": "trusted",
+                "256-04-11-1": "trusted",
+                "260-01-1": "main_not_in_input",
+                "145-01-1": "main_shares_number",
+            },
+        )
 
     @patch("src.batch_main.pdf_reader")
     @patch("src.batch_main.sheets_client")
@@ -774,7 +820,7 @@ class TestStep4AttachmentPassthrough(unittest.TestCase):
     """``step4_generate_pdfs`` の添付資料パススルー。
 
     メイン結果処理ループで case_map を構築し、batch_attachments.json を
-    読んで添付資料をメインと同じフォルダへコピーする。
+    読んで添付資料（X-1…）をメイン（X-0）と同じフォルダへコピーする。
     """
 
     def setUp(self):
@@ -798,7 +844,7 @@ class TestStep4AttachmentPassthrough(unittest.TestCase):
     def test_step4_copies_attachment_to_main_folder(
         self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
     ):
-        """添付資料は同じ管理番号のメインと同じ医院/個人フォルダにコピーされる。"""
+        """添付資料（111-22-3）はメイン（111-22-0）と同じ医院/個人フォルダにコピーされる。"""
         _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
         self._att_file.write_text(json.dumps([
             {
@@ -812,7 +858,7 @@ class TestStep4AttachmentPassthrough(unittest.TestCase):
         batch_main.step4_generate_pdfs(
             profile,
             results=_make_batch_results(1),
-            items=_make_batch_items(["111-22-3実践事例.pdf"]),
+            items=_make_batch_items(["111-22-0実践事例.pdf"]),
         )
 
         # upload は 2 回（メイン + 添付資料）。添付資料は同じ医院番号 + 医院名
@@ -833,6 +879,9 @@ class TestStep4AttachmentPassthrough(unittest.TestCase):
             "【添付資料】111-22-3【添付資料】補足.pdf",
         )
         self.assertEqual(att_row.kwargs["management_number"], "111-22-3")
+        self.assertEqual(att_row.kwargs["source_file_name"], "111-22-3【添付資料】補足.pdf")
+        main_row = mock_sheets.append_output_record.call_args_list[0]
+        self.assertEqual(main_row.kwargs["source_file_name"], "111-22-0実践事例.pdf")
         # コメントページ生成・マージは添付資料には行われない（メイン1件分のみ）
         self.assertEqual(mock_creator.create_comment_page.call_count, 1)
         self.assertEqual(mock_merger.merge_pdfs.call_count, 1)
@@ -842,13 +891,15 @@ class TestStep4AttachmentPassthrough(unittest.TestCase):
     @patch("src.batch_main.drive_client")
     @patch("src.batch_main.sheets_client")
     @patch("src.batch_main.ensure_fonts")
-    def test_step4_orphan_attachment_skipped_with_warning(
+    def test_step4_attachment_without_main_is_pending_not_error(
         self, mock_fonts, mock_sheets, mock_drive, mock_creator, mock_merger,
     ):
-        """対応するメインが results に無く、マスターにも未登録の添付資料は
-        スキップされ warning が出る。"""
+        """メイン（X-0）がこの実行にも出力一覧にも無い添付資料は「添付保留」。
+
+        エラーには数えず、Step 4完了の行と完了マーカーに「添付保留 N件」を
+        別枠で示す。参加者マスターの番号から個人を推定しない。
+        """
         _install_step4_mocks(mock_drive, mock_merger, mock_sheets)
-        mock_sheets.lookup_participant_by_management_number.return_value = None
         self._att_file.write_text(json.dumps([
             {
                 "file_id": "id_orphan",
@@ -858,16 +909,29 @@ class TestStep4AttachmentPassthrough(unittest.TestCase):
         ]))
         profile = _make_profile()
 
-        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+        with self.assertLogs("jissen_comment", level="INFO") as log_ctx:
             batch_main.step4_generate_pdfs(
                 profile,
                 results=_make_batch_results(1),
-                items=_make_batch_items(["111-22-3実践事例.pdf"]),
+                items=_make_batch_items(["111-22-0実践事例.pdf"]),
             )
 
-        # メイン 1 件のみ upload。孤児添付資料はコピーされない。
+        # メイン 1 件のみ upload。保留の添付資料はコピーされない。
         self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 1)
-        self.assertIn("999-99-9【添付資料】孤児.pdf", "\n".join(log_ctx.output))
+        mock_sheets.lookup_participant_by_management_number.assert_not_called()
+        messages = [r.getMessage() for r in log_ctx.records]
+        self.assertIn(
+            "添付資料を保留（エラーではありません）: 対応するメイン実践事例"
+            "（管理番号 999-99-0）が出力一覧「出力一覧」にまだありません。"
+            "メインを同じ入力フォルダに入れて再実行すると自動でコピーされます: "
+            "999-99-9【添付資料】孤児.pdf",
+            messages,
+        )
+        done_line = [m for m in messages if m.startswith("Step 4完了")][-1]
+        self.assertIn("エラー 0/1件", done_line)
+        self.assertTrue(done_line.endswith(" / 添付保留 1件"))
+        marker = mock_sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 1件 / エラー 0件 / 未取得 0件 / 添付保留 1件")
 
     @patch("src.batch_main.pdf_merger")
     @patch("src.batch_main.pdf_creator")
@@ -893,10 +957,11 @@ class TestStep4AttachmentPassthrough(unittest.TestCase):
         batch_main.step4_generate_pdfs(
             profile,
             results=_make_batch_results(1),
-            items=_make_batch_items(["111-22-3実践事例.pdf"]),
+            items=_make_batch_items(["111-22-0実践事例.pdf"]),
         )
 
         # メイン・添付資料ともに医院番号 111 + 医院名 山田歯科で呼ばれる
+        self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 2)
         for call in mock_drive.upload_pdf_to_clinic_person.call_args_list:
             self.assertEqual(call.kwargs["clinic_number"], "111")
             self.assertEqual(call.kwargs["clinic_name"], "山田歯科")
@@ -1259,7 +1324,7 @@ class TestStep4MasterSheetIntegration(unittest.TestCase):
         batch_main.step4_generate_pdfs(
             profile,
             results=_make_batch_results(1),
-            items=_make_batch_items(["111-22-3実践事例.pdf"]),
+            items=_make_batch_items(["111-22-0実践事例.pdf"]),
         )
 
         # メイン + 添付資料が同じ tanaka@example.com に集約 → 下書きは 1 通
@@ -1686,6 +1751,33 @@ class TestReconstructItemsFromDrive(unittest.TestCase):
         mock_drive.download_pdf.assert_not_called()
 
     @patch("src.batch_main.drive_client")
+    def test_rebuilt_attachments_record_pre_fix_row_trust(self, mock_drive):
+        """回収経路で再構築する添付資料にも ``pre_fix_row_trust`` を保存する（Drive の全件から）。"""
+        from pathlib import Path as _P
+        import tempfile as _tf
+        mock_drive.list_pdfs.return_value = [
+            {"id": "m1", "name": "256-16-0【B3】実践事例_医院の取り組み.pdf"},
+            {"id": "m2", "name": "256-04-11-0【B3】チーム実践_接遇改善.pdf"},
+            {"id": "m3", "name": "256-04-12【B3】読書_感想.pdf"},
+            {"id": "a1", "name": "256-16-1【添付資料】補足データ.pdf"},
+            {"id": "a2", "name": "256-15-1【添付資料】補足データ.pdf"},
+            {"id": "a3", "name": "256-04-11-1【添付資料】議事録.pdf"},
+        ]
+        with _tf.TemporaryDirectory() as tmp:
+            with patch.object(batch_main, "LOGS_DIR", _P(tmp)):
+                batch_main.reconstruct_items_from_drive(_make_profile())
+                att = json.loads((_P(tmp) / "batch_attachments.json").read_text())
+        self.assertEqual(
+            {r["management_number"]: r["pre_fix_row_trust"] for r in att},
+            {
+                "256-16-1": "trusted",
+                "256-15-1": "main_not_in_input",
+                # チーム実践 256-04-11-0 と宿題 256-04-12 はどちらも 256-04-1
+                "256-04-11-1": "main_shares_number",
+            },
+        )
+
+    @patch("src.batch_main.drive_client")
     def test_custom_id_independent_of_scan_order(self, mock_drive):
         """走査順が入れ替わっても file→custom_id 対応は不変（位置依存しない）。
 
@@ -2067,10 +2159,66 @@ class TestZeroNewItemsGracefulExit(unittest.TestCase):
         mock_sheets.get_open_batch_ids.return_value = []
         mock_step1.return_value = []  # 新規 0 件
 
-        batch_main.run(batch_mode=True, step="all")  # 例外なく戻る
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)), \
+                patch.object(batch_main, "step4_generate_pdfs") as mock_step4:
+            # step1 が保存した添付資料の予約も 0 件
+            (Path(tmp) / "batch_attachments.json").write_text("[]")
+            batch_main.run(batch_mode=True, step="all")  # 例外なく戻る
 
         mock_step2.assert_not_called()
         mock_step3.assert_not_called()
+        mock_step4.assert_not_called()
+
+    @patch("src.batch_main.gmail_client")
+    @patch("src.batch_main.ensure_fonts")
+    @patch("src.batch_main.drive_client")
+    @patch("src.batch_main.step3_wait_and_get_results")
+    @patch("src.batch_main.step2_submit_batch")
+    @patch("src.batch_main.step1_prepare")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.discover.resolve_run_config")
+    def test_zero_new_mains_still_copies_queued_attachment(
+        self, mock_resolve, mock_sheets, mock_step1, mock_step2, mock_step3,
+        mock_drive, mock_fonts, mock_gmail,
+    ):
+        """新規メイン 0 件でも、step1 が予約した添付資料はコピーしてから終了する。
+
+        メイン 256-16-0 は前回までに処理済みで、添付資料 256-16-1 だけが後から
+        入力フォルダに追加されたケース（以前は予約が黙って捨てられていた）。
+        """
+        mock_resolve.return_value = _make_profile()
+        mock_sheets.get_open_batch_ids.return_value = []
+        mock_step1.return_value = []  # 新規メイン 0 件
+        _install_step4_mocks(mock_drive, MagicMock(), mock_sheets)
+        mock_sheets.get_processed_management_numbers.return_value = {"256-16-0"}
+        mock_sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={"256-16-0": ("A歯科", "甲 太郎")}, legacy={},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)):
+            (Path(tmp) / "batch_attachments.json").write_text(json.dumps([
+                {
+                    "file_id": "id_att",
+                    "file_name": "256-16-1【添付資料】補足データ.pdf",
+                    "management_number": "256-16-1",
+                }
+            ]))
+            batch_main.run(batch_mode=True, step="all")
+
+        mock_step2.assert_not_called()
+        mock_step3.assert_not_called()
+        upload = mock_drive.upload_pdf_to_clinic_person.call_args.kwargs
+        self.assertEqual(upload["file_name"], "256-16-1【添付資料】補足データ.pdf")
+        self.assertEqual(
+            (upload["clinic_number"], upload["clinic_name"], upload["person_name"]),
+            ("256", "A歯科", "甲 太郎"),
+        )
+        row = mock_sheets.append_output_record.call_args.kwargs
+        self.assertEqual(row["management_number"], "256-16-1")
+        marker = mock_sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 1件 / エラー 0件 / 未取得 0件")
 
     @patch("src.batch_main.discover.resolve_run_config")
     def test_step_results_without_batch_id_file_gives_clear_error(
@@ -2336,8 +2484,8 @@ class TestStep4CaseMapForProcessedMains(unittest.TestCase):
         self._att_file.write_text(_json.dumps([
             {
                 "file_id": "id_att",
-                "file_name": "001-01-0【添付資料】補足.pdf",
-                "management_number": "001-01-0",
+                "file_name": "001-01-1【添付資料】補足.pdf",
+                "management_number": "001-01-1",
             }
         ]))
 
@@ -2348,7 +2496,334 @@ class TestStep4CaseMapForProcessedMains(unittest.TestCase):
             c.kwargs["file_name"]
             for c in mock_drive.upload_pdf_to_clinic_person.call_args_list
         ]
-        self.assertEqual(upload_names, ["001-01-0【添付資料】補足.pdf"])
+        self.assertEqual(upload_names, ["001-01-1【添付資料】補足.pdf"])
+
+
+class TestBatchManagementNumberRoutingE2E(unittest.TestCase):
+    """本番のファイル名の形での Batch モード e2e（管理番号の全桁読み + 添付資料の振り分け）。"""
+
+    MAIN_A = "256-16-0【B3】実践事例_医院の取り組み.pdf"
+    MAIN_TEAM = "256-04-11-0【B3】チーム実践_接遇改善.pdf"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.logs_dir = Path(self._tmp.name)
+        patches = [
+            patch.object(batch_main, "LOGS_DIR", self.logs_dir),
+            patch("src.batch_main.ensure_fonts"),
+            patch("src.batch_main.pdf_merger"),
+            patch("src.batch_main.pdf_creator"),
+            patch("src.batch_main.gmail_client"),
+            patch("src.batch_main.drive_client"),
+            patch("src.batch_main.sheets_client"),
+        ]
+        mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        self.merger, self.drive, self.sheets = mocks[2], mocks[5], mocks[6]
+        _install_step4_mocks(self.drive, self.merger, self.sheets)
+        self.sheets.get_processed_management_numbers.return_value = set()
+        # チーム事例の配布先はマスター未登録（報告者のフォルダのみ）
+        self.sheets.lookup_participant_by_management_number.return_value = None
+
+    def _queue_attachments(self, records: list[dict]) -> None:
+        (self.logs_dir / "batch_attachments.json").write_text(json.dumps(records))
+
+    @staticmethod
+    def _results(*people: tuple[str, str]) -> dict[str, dict[str, str]]:
+        return {
+            f"item_{i:04d}": {
+                "clinic_name": clinic, "person_name": person,
+                "sample_title": "事例タイトル", "comment": "コメント本文",
+            }
+            for i, (clinic, person) in enumerate(people, start=1)
+        }
+
+    def _attachment_uploads(self) -> dict[str, tuple[str, str, str]]:
+        return {
+            c.kwargs["file_name"]: (
+                c.kwargs["clinic_number"], c.kwargs["clinic_name"], c.kwargs["person_name"],
+            )
+            for c in self.drive.upload_pdf_to_clinic_person.call_args_list
+            if "【添付資料】" in c.kwargs["file_name"]
+        }
+
+    def test_attachments_land_with_their_own_x0_mains(self):
+        """256-16-1 / 256-16-2 は 256-16-0 の、256-04-11-1 は 256-04-11-0 のフォルダへ。"""
+        self._queue_attachments([
+            {"file_id": "a1", "file_name": "256-16-1【添付資料】補足データ.pdf",
+             "management_number": "256-16-1"},
+            {"file_id": "a2", "file_name": "256-16-2【添付資料】写真.pdf",
+             "management_number": "256-16-2"},
+            {"file_id": "a3", "file_name": "256-04-11-1【添付資料】議事録.pdf",
+             "management_number": "256-04-11-1"},
+        ])
+
+        batch_main.step4_generate_pdfs(
+            _make_profile(),
+            results=self._results(("A歯科", "甲 太郎"), ("B歯科", "乙 花子")),
+            items=_make_batch_items([self.MAIN_A, self.MAIN_TEAM]),
+        )
+
+        self.assertEqual(self._attachment_uploads(), {
+            "256-16-1【添付資料】補足データ.pdf": ("256", "A歯科", "甲 太郎"),
+            "256-16-2【添付資料】写真.pdf": ("256", "A歯科", "甲 太郎"),
+            "256-04-11-1【添付資料】議事録.pdf": ("256", "B歯科", "乙 花子"),
+        })
+        rows = [
+            (c.kwargs["management_number"], c.kwargs["source_file_name"])
+            for c in self.sheets.append_output_record.call_args_list
+        ]
+        self.assertEqual(rows, [
+            ("256-16-0", self.MAIN_A),
+            ("256-04-11-0", self.MAIN_TEAM),
+            ("256-16-1", "256-16-1【添付資料】補足データ.pdf"),
+            ("256-16-2", "256-16-2【添付資料】写真.pdf"),
+            ("256-04-11-1", "256-04-11-1【添付資料】議事録.pdf"),
+        ])
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 5件 / エラー 0件 / 未取得 0件")
+
+    def test_number_stored_by_old_version_is_recomputed_from_file_name(self):
+        """旧バージョンが保存した切り詰めた管理番号（256-04-1）は使わず、ファイル名から求め直す。"""
+        self._queue_attachments([
+            {"file_id": "a3", "file_name": "256-04-11-1【添付資料】議事録.pdf",
+             "management_number": "256-04-1"},
+        ])
+
+        batch_main.step4_generate_pdfs(
+            _make_profile(),
+            results=self._results(("B歯科", "乙 花子")),
+            items=_make_batch_items([self.MAIN_TEAM]),
+        )
+
+        self.assertEqual(self._attachment_uploads(), {
+            "256-04-11-1【添付資料】議事録.pdf": ("256", "B歯科", "乙 花子"),
+        })
+        att_row = self.sheets.append_output_record.call_args_list[-1].kwargs
+        self.assertEqual(att_row["management_number"], "256-04-11-1")
+
+    def test_history_main_via_output_sheet(self):
+        """メインが過去の実行で処理済みなら、出力一覧の記録（医院名・個人名）へコピー。"""
+        self._queue_attachments([
+            {"file_id": "a1", "file_name": "256-16-1【添付資料】補足データ.pdf",
+             "management_number": "256-16-1"},
+        ])
+        self.sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={"256-16-0": ("記録歯科", "甲 太郎")}, legacy={},
+        )
+
+        batch_main.step4_generate_pdfs(_make_profile(), results={}, items=[])
+
+        self.sheets.get_recorded_main_destinations.assert_called_once_with(
+            sheet_name="出力一覧",
+        )
+        self.assertEqual(self._attachment_uploads(), {
+            "256-16-1【添付資料】補足データ.pdf": ("256", "記録歯科", "甲 太郎"),
+        })
+        upload = self.drive.upload_pdf_to_clinic_person.call_args.kwargs
+        self.assertFalse(upload["clinic_name_authoritative"])
+
+    def test_step4_legacy_rows_count_as_processed(self):
+        """修正前のタブ（A=256-04-0 / 256-04-1、G 空）への回収・再実行。
+
+        結果がある 256-04-11-0 は CB-3 で再アップロードせず（添付資料の出力先には
+        登録）、結果が無い 256-04-03 は「未取得」ではなく処理済みスキップに数える。
+        """
+        self.sheets.get_processed_management_numbers.return_value = {
+            "256-04-0", "256-04-1",
+        }
+        self.sheets.get_legacy_management_numbers.return_value = {
+            "256-04-0", "256-04-1",
+        }
+        self._queue_attachments([
+            {"file_id": "a3", "file_name": "256-04-11-1【添付資料】議事録.pdf",
+             "management_number": "256-04-1"},
+        ])
+        items = _make_batch_items([self.MAIN_TEAM, "256-04-03【B3】読書_感想.pdf"])
+
+        batch_main.step4_generate_pdfs(
+            _make_profile(), results=self._results(("B歯科", "乙 花子")), items=items,
+        )
+
+        # メインは再アップロードされず、添付資料だけがメインの出力先へ
+        self.assertEqual(
+            [c.kwargs["file_name"]
+             for c in self.drive.upload_pdf_to_clinic_person.call_args_list],
+            ["256-04-11-1【添付資料】議事録.pdf"],
+        )
+        self.assertEqual(self._attachment_uploads(), {
+            "256-04-11-1【添付資料】議事録.pdf": ("256", "B歯科", "乙 花子"),
+        })
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 1件 / エラー 0件 / 未取得 0件")
+
+    def test_pre_fix_rows_used_only_when_trusted(self):
+        """修正前の形式の行は、レコードの ``pre_fix_row_trust`` が ``trusted`` のときだけ使う。
+
+        - 256-16-1: trusted、A=256-16-0 の修正前の行 → その出力先へ
+        - 260-01-1（run 139 の形）: メイン 260-01-0 は入力に無い。A=260-01-0 の行は
+          宿題 260-01-01 の行 → 送らず添付保留（NOT_FOUND）
+        - 256-17-1: 旧バージョンのレコード（キー無し）→ 信用しない側に倒して添付保留
+          （NOT_FOUND）
+        """
+        self._queue_attachments([
+            {"file_id": "a1", "file_name": "256-16-1【添付資料】補足データ.pdf",
+             "management_number": "256-16-1", "pre_fix_row_trust": "trusted"},
+            {"file_id": "a2", "file_name": "260-01-1【添付資料】実践事例①_結果.pdf",
+             "management_number": "260-01-1",
+             "pre_fix_row_trust": "main_not_in_input"},
+            {"file_id": "a3", "file_name": "256-17-1【添付資料】補足データ.pdf",
+             "management_number": "256-17-1"},
+        ])
+        self.sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={},
+            legacy={
+                "256-16-0": ("記録歯科", "甲 太郎"),
+                "260-01-0": ("A歯科", "宿題の人"),
+                "256-17-0": ("B歯科", "乙 花子"),
+            },
+        )
+
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            batch_main.step4_generate_pdfs(_make_profile(), results={}, items=[])
+
+        self.assertEqual(self._attachment_uploads(), {
+            "256-16-1【添付資料】補足データ.pdf": ("256", "記録歯科", "甲 太郎"),
+        })
+        pending = [
+            r.getMessage() for r in log_ctx.records
+            if r.getMessage().startswith("添付資料を保留")
+        ]
+        self.assertEqual(len(pending), 2)
+        self.assertTrue(all("にまだありません。" in m for m in pending))
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 1件 / エラー 0件 / 未取得 0件 / 添付保留 2件")
+
+    def test_team_attachment_routes_to_pre_fix_row_of_its_team_main(self):
+        """チーム実践 256-04-11-0 は修正前に A=256-04-1 で記録 → 256-04-11-1 はその行へ。"""
+        self._queue_attachments([
+            {"file_id": "a3", "file_name": "256-04-11-1【添付資料】議事録.pdf",
+             "management_number": "256-04-11-1", "pre_fix_row_trust": "trusted"},
+        ])
+        self.sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={}, legacy={"256-04-1": ("B歯科", "乙 花子")},
+        )
+
+        batch_main.step4_generate_pdfs(_make_profile(), results={}, items=[])
+
+        self.assertEqual(self._attachment_uploads(), {
+            "256-04-11-1【添付資料】議事録.pdf": ("256", "B歯科", "乙 花子"),
+        })
+
+    def _ambiguous_message(self, main_mgmt, legacy_key, file_name):
+        return (
+            f"添付資料を保留（エラーではありません）: メイン実践事例（管理番号 {main_mgmt}）は"
+            f"出力一覧「出力一覧」の修正前の形式の行（管理番号 {legacy_key}）で処理済み扱いに"
+            "なっていて、出力先の個人フォルダを 1 つに決められません。正しい個人フォルダへ手動で"
+            "コピーするか、README「増分処理（重複検知）」の手順でメインを再処理すると"
+            f"自動でコピーされます: {file_name}"
+        )
+
+    def test_sibling_row_is_not_used_when_main_shares_its_short_number(self):
+        """宿題 145-01-07 の修正前の行（A=145-01-0、1 行だけ）があり、Step1 は入力に
+        145-01-0 と 145-01-07 の両方を見た（main_shares_number）→ 送らず添付保留（AMBIGUOUS）。"""
+        self._queue_attachments([
+            {"file_id": "a1", "file_name": "145-01-1【添付資料】補足データ.pdf",
+             "management_number": "145-01-1", "pre_fix_row_trust": "main_shares_number"},
+        ])
+        self.sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={}, legacy={"145-01-0": ("A歯科", "宿題の人")},
+        )
+
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            batch_main.step4_generate_pdfs(_make_profile(), results={}, items=[])
+
+        self.drive.upload_pdf_to_clinic_person.assert_not_called()
+        self.assertIn(
+            self._ambiguous_message("145-01-0", "145-01-0", "145-01-1【添付資料】補足データ.pdf"),
+            [r.getMessage() for r in log_ctx.records],
+        )
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 0件 / エラー 0件 / 未取得 0件 / 添付保留 1件")
+
+    def test_pre_fix_rows_that_disagree_leave_attachment_pending(self):
+        """trusted でも、A=145-01-0 の修正前の行どうしが食い違えば添付保留（AMBIGUOUS）。"""
+        self._queue_attachments([
+            {"file_id": "a1", "file_name": "145-01-1【添付資料】補足データ.pdf",
+             "management_number": "145-01-1", "pre_fix_row_trust": "trusted"},
+        ])
+        self.sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={}, legacy={"145-01-0": None},
+        )
+
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            batch_main.step4_generate_pdfs(_make_profile(), results={}, items=[])
+
+        self.drive.upload_pdf_to_clinic_person.assert_not_called()
+        self.assertIn(
+            self._ambiguous_message("145-01-0", "145-01-0", "145-01-1【添付資料】補足データ.pdf"),
+            [r.getMessage() for r in log_ctx.records],
+        )
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 0件 / エラー 0件 / 未取得 0件 / 添付保留 1件")
+
+    def test_google_auth_error_during_attachment_copy_stops_step4(self):
+        """添付資料コピー中の Google 認証切れは 1 件ずつのエラーにせず Step4 を止める。"""
+        from google.auth.exceptions import RefreshError as _RefreshError
+
+        self._queue_attachments([
+            {"file_id": "a1", "file_name": "256-16-1【添付資料】補足データ.pdf",
+             "management_number": "256-16-1"},
+            {"file_id": "a2", "file_name": "256-16-2【添付資料】写真.pdf",
+             "management_number": "256-16-2"},
+        ])
+        self.drive.download_pdf.side_effect = [
+            b"%PDF-1.4 fake", _RefreshError("invalid_grant"),
+        ]
+
+        with self.assertRaises(_RefreshError):
+            batch_main.step4_generate_pdfs(
+                _make_profile(),
+                results=self._results(("A歯科", "甲 太郎")),
+                items=_make_batch_items([self.MAIN_A]),
+            )
+
+        self.assertEqual(self.drive.download_pdf.call_count, 2)
+
+
+class TestStep1LegacyProcessedRows(unittest.TestCase):
+    """step1: 修正前のタブへの再実行で、旧形式の行に記録済みの PDF を再投入しない。"""
+
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.drive_client")
+    def test_legacy_recorded_files_are_not_resubmitted(
+        self, mock_drive, mock_sheets, mock_reader,
+    ):
+        mock_drive.list_pdfs.return_value = [
+            {"id": "id_1", "name": "256-04-03【B3】読書_感想.pdf"},
+            {"id": "id_2", "name": "256-04-08【B3】読書_感想.pdf"},
+            {"id": "id_3", "name": "256-16-0【B3】実践事例_医院の取り組み.pdf"},
+            {"id": "id_4", "name": "256-05-03【B3】読書_感想.pdf"},
+        ]
+        # 修正前の行: 256-04-03 を A=256-04-0（G 空）で記録。256-16-0 は完全一致
+        mock_sheets.get_processed_management_numbers.return_value = {
+            "256-04-0", "256-16-0",
+        }
+        mock_sheets.get_legacy_management_numbers.return_value = {"256-04-0"}
+        mock_sheets.get_recorded_attachment_names.return_value = set()
+        _install_step1_mocks(mock_drive, mock_reader)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(batch_main, "LOGS_DIR", Path(tmp)):
+            items = batch_main.step1_prepare(_make_profile(), test_count=0)
+
+        self.assertEqual(
+            [it["pdf_file_name"] for it in items], ["256-05-03【B3】読書_感想.pdf"],
+        )
+        mock_drive.download_pdf.assert_called_once_with("id_4")
 
 
 class TestStep1FailFast(unittest.TestCase):
@@ -2970,6 +3445,12 @@ class TestTeamCaseDistributionBatch(unittest.TestCase):
         self.assertEqual(mock_drive.upload_pdf_to_clinic_person.call_count, 3)
         self.assertEqual(mock_sheets.append_output_record.call_count, 3)
         self.assertEqual(uploads_at_append, [3, 3, 3])
+        # G 列（元ファイル名）はメンバー行も報告者の PDF（管理番号の出どころ）
+        self.assertEqual(
+            {c.kwargs["source_file_name"]
+             for c in mock_sheets.append_output_record.call_args_list},
+            {"001-01-0【α】チーム実践_接遇改善.pdf"},
+        )
         # 医院フォルダURLシートには報告者の医院 + 配布先メンバーの医院も記録
         # される（Phase 27）。
         clinic_rows = [

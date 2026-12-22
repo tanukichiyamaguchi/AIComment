@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, patch
 
 from src import batch_main, main
 from src.config import LOGS_DIR
+from src.sheets_client import RecordedMains
 
 
 # ── 共通 env vars（プロファイル loader が必要とするシークレット名） ──
@@ -47,7 +48,7 @@ _PROFILE_ENV = {
 def _make_pdf_files(n: int) -> list[dict]:
     """仮想 PDF メタデータを n 件返す。
 
-    実践事例 PDF と同様に、ファイル名先頭へ ``NNN-NN-N`` 形式の管理番号を
+    実践事例 PDF と同様に、ファイル名先頭へ管理番号（メインの ``X-0`` の形）を
     埋め込む（``extract_management_number`` の入力になる）。i 件目は
     ``00i-00-0pdf_000i.pdf`` → 管理番号 ``00i-00-0``。
     """
@@ -100,6 +101,11 @@ def _install_main_mocks(
     mock_sheets.read_master_records.return_value = []
     mock_sheets.lookup_clinic_name.return_value = ""
     mock_sheets.lookup_email_by_clinic_and_person.return_value = ""
+    # 出力一覧に記録済みのメイン・修正前の形式の行: なし
+    mock_sheets.get_recorded_main_destinations.return_value = RecordedMains(
+        exact={}, legacy={},
+    )
+    mock_sheets.get_legacy_management_numbers.return_value = set()
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -378,10 +384,10 @@ class TestProfileCrossContamination(unittest.TestCase):
 
 
 class TestManagementNumberFromFilename(unittest.TestCase):
-    """管理番号は実践事例 PDF のファイル名先頭（NNN-NN-N）から抽出される。
+    """管理番号は実践事例 PDF のファイル名先頭のコード全体から抽出される。
 
     自動採番は廃止済み。各 PDF の管理番号は、その PDF のファイル名先頭の
-    8 文字コードと一致しなければならない。
+    コードと一致しなければならない。
     """
 
     def setUp(self):
@@ -491,7 +497,7 @@ class TestManagementNumberFromFilename(unittest.TestCase):
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """先頭が NNN-NN-N でない PDF はスキップされ、warning にファイル名が出る。
+        """先頭が管理番号でない PDF はスキップされ、warning にファイル名が出る。
 
         管理番号を持たない PDF は重複検知が原理的に不可能なため、再実行のたび
         サイレントに再処理せずスキップして可視化する（増分処理 / Q1=B 仕様）。
@@ -705,8 +711,13 @@ class TestBatchE2E(unittest.TestCase):
         mock_sheets.BATCH_STATE_DONE = "回収完了"
         # 添付資料の記録済みマーカー: なし
         mock_sheets.get_recorded_attachment_names.return_value = set()
-        # マスター単独の添付ルーティング: 未登録
+        # チーム事例の報告者: マスター未登録
         mock_sheets.lookup_participant_by_management_number.return_value = None
+        # 出力一覧に記録済みのメイン・修正前の形式の行: なし
+        mock_sheets.get_recorded_main_destinations.return_value = RecordedMains(
+            exact={}, legacy={},
+        )
+        mock_sheets.get_legacy_management_numbers.return_value = set()
         # チャンク分割: 実物同様に「1 チャンク」を返す
         mock_gen.plan_batch_chunks.side_effect = (
             lambda items: [items] if items else []
@@ -1010,16 +1021,14 @@ class TestLegacyBehaviorRegression(unittest.TestCase):
     @patch("src.main.comment_generator")
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
-    def test_management_number_is_eight_char_code_from_filename(
+    def test_management_number_is_leading_code_from_filename(
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """管理番号は PDF ファイル名先頭の 8 文字 NNN-NN-N コードと一致する。
+        """管理番号は PDF ファイル名先頭のコード全体と一致する。
 
         自動採番（6 桁ゼロパディング連番）は廃止済み。
         """
-        import re
-        _pattern = re.compile(r"^\d{3}-\d{2}-\d$")
         _install_main_mocks(
             mock_drive, mock_sheets, mock_gen, mock_reader,
             mock_creator, mock_merger, mock_fonts, pdf_count=2,
@@ -1027,11 +1036,11 @@ class TestLegacyBehaviorRegression(unittest.TestCase):
 
         main.run(test_count=0, profile_name="jissen_default")
 
-        for c in mock_sheets.append_output_record.call_args_list:
-            mgmt = c.kwargs["management_number"]
-            # NNN-NN-N 形式、計 8 文字
-            self.assertEqual(len(mgmt), 8)
-            self.assertRegex(mgmt, _pattern)
+        self.assertEqual(
+            [c.kwargs["management_number"]
+             for c in mock_sheets.append_output_record.call_args_list],
+            [_expected_mgmt_number(1), _expected_mgmt_number(2)],
+        )
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_creator")
@@ -1584,8 +1593,8 @@ class TestIncrementalDedupE2E(unittest.TestCase):
 class TestAttachmentPassthroughE2E(unittest.TestCase):
     """添付資料パススルーの E2E（mock ベース）。
 
-    ファイル名に「【添付資料】」を含む PDF は AI 処理せず、同じ管理番号の
-    メイン実践事例 PDF と同じ ``<医院名>/<個人名>/`` フォルダへ元ファイル名
+    ファイル名に「【添付資料】」を含む PDF（``X-1``, ``X-2``…）は AI 処理せず、
+    メイン実践事例 PDF（``X-0``）と同じ ``<医院名>/<個人名>/`` フォルダへ元ファイル名
     のままコピーされる。メイン経路と passthrough 経路が出力（Drive / シート）
     で合流することを検証する。
     """
@@ -1621,10 +1630,10 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """通常モード E2E: メイン + 添付資料が同じ管理番号・同じフォルダに出力。"""
+        """通常モード E2E: メイン（001-01-0）+ 添付資料（001-01-1）が同じフォルダに出力。"""
         mock_drive.list_pdfs.return_value = [
             {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-            {"id": "id_att", "name": "001-01-0【添付資料】補足資料.pdf"},
+            {"id": "id_att", "name": "001-01-1【添付資料】補足資料.pdf"},
         ]
         mock_drive.download_pdf.return_value = b"%PDF-1.4 fake"
         mock_drive.upload_pdf_to_clinic_person.return_value = {
@@ -1664,17 +1673,21 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         self.assertEqual(clinic_numbers, {"001"})
         self.assertEqual(clinics, {"山田歯科"})
         self.assertEqual(persons, {"田中太郎"})
-        # シートは 2 行。両方とも管理番号 001-01-0。メイン処理が先、添付資料が後。
+        # シートは 2 行。管理番号はそれぞれ自分自身のコード（G 列は元ファイル名）。
+        # メイン処理が先、添付資料が後。
         self.assertEqual(mock_sheets.append_output_record.call_count, 2)
         rows = mock_sheets.append_output_record.call_args_list
         self.assertEqual(
-            {r.kwargs["management_number"] for r in rows}, {"001-01-0"}
+            [(r.kwargs["management_number"], r.kwargs["source_file_name"])
+             for r in rows],
+            [("001-01-0", "001-01-0実践事例.pdf"),
+             ("001-01-1", "001-01-1【添付資料】補足資料.pdf")],
         )
         # メイン行（実践事例タイトル）→ 添付資料行（【添付資料】始まり）の順
         self.assertEqual(rows[0].kwargs["sample_name"], "事例タイトル")
         self.assertEqual(
             rows[1].kwargs["sample_name"],
-            "【添付資料】001-01-0【添付資料】補足資料.pdf",
+            "【添付資料】001-01-1【添付資料】補足資料.pdf",
         )
 
     @patch("src.batch_main.ensure_fonts")
@@ -1691,7 +1704,7 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         """Batch モード E2E: 添付資料は Batch API に投げず step4 でコピーされる。"""
         mock_drive.list_pdfs.return_value = [
             {"id": "id_main", "name": "001-01-0実践事例.pdf"},
-            {"id": "id_att", "name": "001-01-0【添付資料】補足資料.pdf"},
+            {"id": "id_att", "name": "001-01-1【添付資料】補足資料.pdf"},
         ]
         mock_drive.download_pdf.return_value = b"%PDF-1.4 fake"
         mock_drive.upload_pdf_to_clinic_person.return_value = {
@@ -1746,17 +1759,20 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         self.assertEqual(att_upload.kwargs["clinic_name"], "山田歯科")
         self.assertEqual(att_upload.kwargs["person_name"], "田中太郎")
         self.assertEqual(
-            att_upload.kwargs["file_name"], "001-01-0【添付資料】補足資料.pdf"
+            att_upload.kwargs["file_name"], "001-01-1【添付資料】補足資料.pdf"
         )
-        # シート 2 行、両方とも管理番号 001-01-0
+        # シート 2 行。管理番号はそれぞれ自分自身のコード（G 列は元ファイル名）
         self.assertEqual(mock_sheets.append_output_record.call_count, 2)
         rows = mock_sheets.append_output_record.call_args_list
         self.assertEqual(
-            {r.kwargs["management_number"] for r in rows}, {"001-01-0"}
+            [(r.kwargs["management_number"], r.kwargs["source_file_name"])
+             for r in rows],
+            [("001-01-0", "001-01-0実践事例.pdf"),
+             ("001-01-1", "001-01-1【添付資料】補足資料.pdf")],
         )
         self.assertEqual(
             rows[1].kwargs["sample_name"],
-            "【添付資料】001-01-0【添付資料】補足資料.pdf",
+            "【添付資料】001-01-1【添付資料】補足資料.pdf",
         )
 
 

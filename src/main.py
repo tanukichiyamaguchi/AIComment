@@ -4,7 +4,8 @@ PDFを読み取り、Claude APIで医院名・氏名・実践事例タイトル�
 コメント付きPDFをDriveに「医院名/個人名/」階層で保存し、出力一覧シートに記録する。
 事前のスプレッドシート入力（Sheet1）は不要。
 
-管理番号は実践事例 PDF のファイル名先頭（``NNN-NN-N`` 形式）から抽出する。
+管理番号は実践事例 PDF のファイル名先頭のコード全体（例 ``256-16-0`` /
+``256-04-03`` / ``256-04-11-0`` / CDC の ``001-01``）から抽出する。
 
 実行モード:
     1. プロファイル（``--profile <name>``）— ``profiles/<name>.yaml`` を読み込み、
@@ -44,7 +45,7 @@ from src.comment_generator import (
     PermanentRunFailureError,
     permanent_failure_message,
 )
-from src.sheets_client import MasterRecord
+from src.sheets_client import MasterRecord, RecordedMains
 
 
 def run(
@@ -57,9 +58,10 @@ def run(
 
     増分処理（重複検知）対応:
         入力フォルダに PDF を継続追加して再実行する運用で、出力先の重複を
-        防ぐ。管理番号（ファイル名先頭の ``NNN-NN-N``）をキーに、出力一覧
+        防ぐ。管理番号（ファイル名先頭のコード全体）をキーに、出力一覧
         シートに既存の PDF は download / Claude API 呼び出しの前に無条件で
-        スキップする。管理番号を持たない PDF は重複検知が原理的に不可能な
+        スキップする（修正前の切り詰めた管理番号の行は
+        ``run_common.resolve_processed_keys`` が解釈する）。管理番号を持たない PDF は重複検知が原理的に不可能な
         ため、毎回再処理せず警告つきでスキップする（fail-loud）。
         既に処理済みの PDF を再処理したい場合は、出力一覧シートの該当行を
         手動で削除すれば、その管理番号は「未処理」扱いに戻り次回実行で
@@ -71,9 +73,12 @@ def run(
         一切しない。入力をファイル名で「メイン」と「添付資料」に早期分類し、
         添付資料は別経路で処理する（lessons.md P-016）。メイン PDF を処理
         するループで管理番号 → ``(医院名, 個人名)`` の対応表を作り、添付資料
-        は同じ管理番号のメインと同じ ``<医院名>/<個人名>/`` フォルダへ元
-        ファイル名のままコピーし、出力一覧シートにも記録する。両経路が合流
-        するのは出力（Drive / シート）だけ。
+        （``X-1``, ``X-2``…）はメイン（``X-0``）と同じ ``<医院名>/<個人名>/``
+        フォルダへ元ファイル名のままコピーし、出力一覧シートにも記録する。
+        メインが過去の実行で処理済みなら出力一覧シートの記録から出力先を引く。
+        メインが見つからない添付資料は「添付保留」（エラーではない）として
+        残し、メイン処理後の再実行でコピーする。両経路が合流するのは出力
+        （Drive / シート）だけ。
 
     Args:
         test_count: 新規 PDF を N 件まで処理（0=全件処理）。重複・管理番号
@@ -120,7 +125,7 @@ def run(
         "skip": 0,
         "skip_no_number": 0,
         "skip_processed": 0,
-        "skip_attachment_orphan": 0,
+        "skip_attachment_pending": 0,
         "error": 0,
     }
 
@@ -132,10 +137,28 @@ def run(
     # 管理番号はファイル名から取れるため、コストのかかる処理に入る前に分類できる。
     # 重複スキップは無条件（bypass なし）。再処理が必要なら出力シートの行を手動削除する。
     # この集合は実行開始時の 1 スナップショット。メイン処理が同一実行内の添付資料
-    # 判定に影響しないよう、ループ中は更新しない。
-    processed = sheets_client.get_processed_management_numbers(
-        sheet_name=cfg.output_sheet_name,
+    # 判定に影響しないよう、ループ中は更新しない。修正前の形式（管理番号を
+    # 切り詰めて記録）の行に記録済みの PDF も処理済みとして含める。
+    processed = run_common.resolve_processed_keys(
+        sheets_client, cfg.output_sheet_name,
+        [f["name"] for f in main_files], logger,
     )
+
+    # 添付資料の重複判定（記録済みの ``【添付資料】<元名>``）と出力先解決
+    # （過去の実行で記録済みのメイン）に使うスナップショット。添付資料が
+    # あるときだけ、アップロードを始める前に読む（アップロード〜実行終了の
+    # 間に Sheets の読み取りを挟まない）。出力一覧の修正前の形式の行を信用して
+    # よいかは、入力フォルダのメイン全件（処理済みかどうかを問わない）から決める。
+    recorded_attachments: set[str] = set()
+    recorded_mains = RecordedMains(exact={}, legacy={})
+    input_mains = run_common.InputMains(f["name"] for f in main_files)
+    if attachment_files:
+        recorded_attachments = sheets_client.get_recorded_attachment_names(
+            sheet_name=cfg.output_sheet_name,
+        )
+        recorded_mains = sheets_client.get_recorded_main_destinations(
+            sheet_name=cfg.output_sheet_name,
+        )
 
     # 医院フォルダURLシート（``<出力シート名>_医院``）への記録は
     # ClinicFolderRecorder が担う（記録済みスナップショット + 実行内重複防止）。
@@ -180,8 +203,8 @@ def run(
     logger.info(f"処理対象: {len(targets)}件のPDF（新規）")
 
     # メイン処理ループで構築する管理番号 → (医院番号, 医院名, 個人名) の
-    # 対応表。添付資料はこの表を引いて、同じ管理番号のメインと同じ出力フォルダ
-    # へコピーする。医院番号と医院名（AI 抽出の生の値）を別々に保持し、添付
+    # 対応表。添付資料（X-1…）はこの表をメインの管理番号（X-0）で引いて、
+    # メインと同じ出力フォルダへコピーする。医院番号と医院名（AI 抽出の生の値）を別々に保持し、添付
     # 資料アップロード時にメインと同じ ``find_or_create_clinic_folder`` を
     # 通じて同じ医院フォルダ（医院番号で識別）に合流させる（P-019）。
     case_map: dict[str, tuple[str, str, str]] = {}
@@ -375,6 +398,7 @@ def run(
                                 sample_name=f"【チーム配布】{sample_title}",
                                 drive_url=member["drive_url"],
                                 sheet_name=cfg.output_sheet_name,
+                                source_file_name=file_name,
                             )
                             clinic_recorder.record(
                                 member["clinic_number"],
@@ -390,6 +414,7 @@ def run(
                         sample_name=sample_title,
                         drive_url=upload_result["webViewLink"],
                         sheet_name=cfg.output_sheet_name,
+                        source_file_name=file_name,
                     )
 
                     # 医院フォルダURLシートに医院を記録（同一医院は 1 行のみ）。
@@ -406,8 +431,8 @@ def run(
                     pdf_path=output_path,
                 )
 
-                # 添付資料パススルー用の対応表を構築。同じ管理番号の添付資料を
-                # このメインと同じ出力フォルダへコピーするために使う。医院名は
+                # 添付資料パススルー用の対応表を構築。このメイン（X-0）の添付資料
+                # （X-1…）を同じ出力フォルダへコピーするために使う。医院名は
                 # 既にマスター標準化済みの値が入っているため、添付資料経路は
                 # この表をそのまま再利用すれば同じフォルダ・同じ列値になる。
                 case_map[mgmt_num] = (clinic_number, clinic_name, person_name)
@@ -457,7 +482,7 @@ def run(
 
         # ── 添付資料パススルー経路 ──
         # 添付資料 PDF は AI 処理（テキスト抽出 / Claude API / コメントページ生成
-        # / 結合）を一切せず、同じ管理番号のメインと同じ出力フォルダへ元ファイル
+        # / 結合）を一切せず、メイン（X-0）と同じ出力フォルダへ元ファイル
         # のままコピーする。メイン処理が完了した後にまとめて処理する。
         # ラン停止中（恒久エラー検知）は添付資料も処理せずスキップする。
         if run_halted is not None:
@@ -469,12 +494,9 @@ def run(
         # （``【添付資料】<元名>`` マーカー）で行う。以前の「メインの管理番号が
         # 処理済みなら添付もスキップ」方式は、メイン処理後に添付だけ後から Drive
         # に追加されたケース等で添付資料が恒久ロストする欠陥があった。
-        recorded_attachments: set[str] = set()
+        # 記録済み集合は実行開始時のスナップショット（recorded_attachments）。
         if attachment_files and run_halted is None:
             logger.info(f"--- 添付資料パススルー: {len(attachment_files)}件 ---")
-            recorded_attachments = sheets_client.get_recorded_attachment_names(
-                sheet_name=cfg.output_sheet_name,
-            )
         for pdf_file in [] if run_halted is not None else attachment_files:
             file_id = pdf_file["id"]
             file_name = pdf_file["name"]
@@ -483,7 +505,7 @@ def run(
             if not mgmt_num:
                 logger.warning(
                     f"管理番号をファイル名から抽出できないため添付資料をスキップ"
-                    f"（先頭が NNN-NN-N / NNN-NN 形式でない）: {file_name}"
+                    f"（先頭が 256-16-1 のような管理番号でない）: {file_name}"
                 )
                 stats["skip_no_number"] += 1
                 continue
@@ -493,30 +515,22 @@ def run(
                 stats["skip_processed"] += 1
                 continue
 
-            # case_map（同一ラン内で処理されたメイン）を最優先。無ければ参加者
-            # マスターだけで出力先を解決するフォールバック（メインが過去ラン処理
-            # 済みで添付だけ後から追加されたケースの恒久ロスト防止）。
-            case = case_map.get(mgmt_num)
-            case_from_master = False
-            if case is None:
-                case = run_common.resolve_case_via_master(
-                    sheets_client, master_records, mgmt_num, logger,
+            # 出力先はこの添付資料のメイン（X-0）から解決する: この実行で処理した
+            # メイン（case_map）→ 過去の実行で出力一覧に記録済みのメイン
+            # （recorded_mains。修正前の形式の行は、それがメイン自身の行だと
+            # 言えるときだけ）。見つからなければ添付保留（エラーではない）。
+            resolved = run_common.resolve_attachment_case(
+                sheets_client, master_records, case_map, recorded_mains, mgmt_num,
+                pre_fix_row_trust=input_mains.pre_fix_row_trust(mgmt_num),
+            )
+            if isinstance(resolved, run_common.AttachmentPending):
+                run_common.log_attachment_pending(
+                    logger, mgmt_num, file_name, cfg.output_sheet_name, resolved,
                 )
-                case_from_master = case is not None
-            if case is None:
-                logger.warning(
-                    f"対応するメイン実践事例 PDF がこの実行で処理されておらず、"
-                    f"参加者マスターにも管理番号 {mgmt_num} が未登録のため"
-                    f"スキップ: {file_name}"
-                )
-                stats["skip_attachment_orphan"] += 1
+                stats["skip_attachment_pending"] += 1
                 continue
 
-            # case_map は (医院番号, 医院名, 個人名)。医院名はメイン処理ループで
-            # 既に参加者マスター標準化済み（未登録時は AI 抽出値）。添付資料は
-            # メインと同じ管理番号 = 同じ医院番号なので、``find_or_create_clinic_folder``
-            # 経由でメインと同じ医院フォルダへコピーされる。
-            clinic_number, clinic_name, person_name = case
+            clinic_number, clinic_name, person_name, authoritative = resolved
             run_common.passthrough_attachment(
                 drive_module=drive_client,
                 sheets_module=sheets_client,
@@ -533,7 +547,7 @@ def run(
                 output_sheet_name=cfg.output_sheet_name,
                 session_outputs_dir=session_outputs_dir,
                 # マスター由来の確定名なら既存フォルダ名の同期を許可
-                clinic_name_authoritative=case_from_master,
+                clinic_name_authoritative=authoritative,
             )
             # ドラフト OFF なら添付コピーの一時ファイルも逐次削除
             # （ディスク滞留防止）。
@@ -556,14 +570,17 @@ def run(
         # PDF 一時ファイルは下書き作成が終わったので削除（例外経路でも必ず）
         shutil.rmtree(session_outputs_dir, ignore_errors=True)
 
+    # 添付保留（メイン未処理の添付資料）はエラーでもスキップでもないため、
+    # 件数があるときだけ別枠で示す。
+    pending = stats["skip_attachment_pending"]
     logger.info("=== 処理完了 ===")
     logger.info(
         f"成功: {stats['success']}件（メイン + 添付資料）, "
         f"テキスト抽出失敗: {stats['skip']}件, "
         f"管理番号なしスキップ: {stats['skip_no_number']}件, "
         f"処理済みスキップ: {stats['skip_processed']}件, "
-        f"添付資料メイン不在スキップ: {stats['skip_attachment_orphan']}件, "
         f"エラー: {stats['error']}件"
+        + (f", 添付保留: {pending}件" if pending else "")
     )
 
     # 出力一覧シートの最終行に「完了」マーカーを 1 行追加（運用者がシート上で
@@ -584,8 +601,10 @@ def run(
         marker_summary = (
             f"成功 {stats['success']}件 / "
             f"エラー {stats['error']}件 / "
-            f"スキップ {stats['skip'] + stats['skip_no_number'] + stats['skip_processed'] + stats['skip_attachment_orphan']}件"
+            f"スキップ {stats['skip'] + stats['skip_no_number'] + stats['skip_processed']}件"
         )
+    if pending:
+        marker_summary += f" / 添付保留 {pending}件"
     run_common.append_completion_marker_safe(
         sheets_client, cfg.output_sheet_name, marker_summary, logger,
     )

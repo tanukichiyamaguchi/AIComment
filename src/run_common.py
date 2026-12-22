@@ -14,9 +14,11 @@ step 分割）だけを持つ。
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 import contextlib
 import logging
 
@@ -29,7 +31,11 @@ from src.comment_generator import PermanentRunFailureError
 from src.errors import OperatorError, OperatorInputError, missing_secret_message
 from src.errors import report_fatal_error, report_warning
 from src.utils import extract_management_number, is_attachment_filename, setup_logging
-from src.utils import mask_name, normalize_name_for_match
+from src.utils import extract_clinic_number, extract_legacy_management_number
+from src.utils import main_number_for_attachment, mask_name, normalize_name_for_match
+
+if TYPE_CHECKING:  # 型注釈専用（実行時は import しない。上記の依存注入の方針）
+    from src.sheets_client import RecordedMains
 
 
 class MasterSheetEmptyError(OperatorError, RuntimeError):
@@ -200,13 +206,14 @@ def select_new_targets(
 ) -> tuple[list[dict], int, int]:
     """メイン PDF から処理対象（新規）を選定する（増分処理 / P-015）。
 
-    管理番号（ファイル名先頭の ``NNN-NN-N``）をキーに、出力一覧シートに既存の
-    PDF と管理番号なし PDF をスキップする。重複スキップは無条件（bypass なし）。
+    管理番号（ファイル名先頭のコード全体、例 ``256-16-0`` / ``256-04-03``）を
+    キーに、出力一覧シートに既存の PDF と管理番号なし PDF をスキップする。重複スキップは無条件（bypass なし）。
     再処理が必要なら出力シートの該当行を手動削除する。
 
     Args:
         main_files: メイン実践事例 PDF のリスト
         processed: 出力一覧シートの処理済み管理番号スナップショット
+            （``resolve_processed_keys`` の戻り値）
         logger: スキップ理由のログ出力先
         skipped_records: 渡された場合、スキップした PDF の manifest レコードを
             追記する（Batch モードの ``batch_step1_skips.json`` 用、M-2）
@@ -223,7 +230,8 @@ def select_new_targets(
         if not mgmt_num:
             logger.warning(
                 f"管理番号をファイル名から抽出できないためスキップ"
-                f"（先頭が NNN-NN-N / NNN-NN 形式でない / 重複検知不可）: {file_name}"
+                f"（先頭が 256-16-0 / 256-04-03 / 001-01 のような管理番号でない / "
+                f"重複検知不可）: {file_name}"
             )
             skip_no_number += 1
             if skipped_records is not None:
@@ -244,6 +252,209 @@ def select_new_targets(
             continue
         targets.append(pdf_file)
     return targets, skip_no_number, skip_processed
+
+
+def resolve_processed_keys(
+    sheets_module: Any,
+    sheet_name: str,
+    file_names: list[str],
+    logger: logging.Logger,
+) -> set[str]:
+    """出力一覧シートから処理済み管理番号の集合を作る（修正前の行も考慮）。
+
+    基本は A 列の管理番号との完全一致（``get_processed_management_numbers``）。
+    ただし修正前のコードは管理番号を切り詰めて記録していた（``256-04-03`` を
+    ``256-04-0`` として記録）。そうした旧形式の行（G 列「元ファイル名」から
+    A 列が再現できない行、``get_legacy_management_numbers``）が、ファイルの
+    旧ルールでの管理番号と一致するなら、そのファイルも処理済みとして扱う
+    （同じ PDF の重複出力・二重課金・下書き重複を防ぐ）。
+
+    「完全一致 OR 切り詰め一致」にしない理由: 新形式の ``234-02-0`` の行が、
+    後から追加された ``234-02-02`` を永久に隠してしまうため。旧ルールで
+    切り詰めが起きるファイル（旧管理番号 != 管理番号）だけを旧形式の行と
+    照合する。
+
+    Args:
+        sheets_module: ``sheets_client``（呼び出し側からの依存注入）
+        sheet_name: 出力一覧シート名
+        file_names: 判定対象 PDF のファイル名
+        logger: ログ出力先
+
+    Returns:
+        処理済み管理番号の集合（すべて完全な管理番号。旧形式の行で処理済みと
+        判定したファイルは、そのファイルの完全な管理番号を含める）。
+    """
+    processed = set(
+        sheets_module.get_processed_management_numbers(sheet_name=sheet_name)
+    )
+    legacy = sheets_module.get_legacy_management_numbers(sheet_name=sheet_name)
+    legacy_hits = 0
+    for name in file_names:
+        key = extract_management_number(name)
+        old = extract_legacy_management_number(name)
+        if key and key not in processed and old != key and old in legacy:
+            logger.info(
+                f"修正前の形式の行（管理番号 {old}）で記録済みのため処理済み扱い: {name}"
+            )
+            processed.add(key)
+            legacy_hits += 1
+    if legacy_hits:
+        logger.warning(
+            f"出力一覧「{sheet_name}」の修正前の形式の行（管理番号が短く記録された行）に"
+            f"一致したため、処理済みとして扱った PDF が {legacy_hits}件あります。"
+            f"この中に未処理の PDF があれば、README「増分処理（重複検知）」の手順で"
+            f"再処理してください"
+        )
+    return processed
+
+
+class AttachmentPending(Enum):
+    """添付資料を「添付保留」にした理由（どちらもエラーではない）。"""
+
+    # メイン（X-0）がこの実行にも出力一覧にも見つからない
+    NOT_FOUND = "not_found"
+    # メインは出力一覧の修正前の形式の行で処理済み扱いだが、その行の持ち主
+    # （どの PDF の行か）・出力先を 1 つに決められない
+    AMBIGUOUS = "ambiguous"
+
+
+class PreFixRowTrust(Enum):
+    """出力一覧の修正前の形式の行を、添付資料のメイン（X-0）の行として信用してよいか。
+
+    修正前の行の A 列は旧ルールの番号（``extract_legacy_management_number``）で、
+    同じ番号になる別の PDF の行かもしれない（宿題 ``145-01-07`` の行も
+    ``145-01-0``）。入力フォルダのメイン一覧から決める（``InputMains``）。
+    値は ``batch_attachments.json`` にも保存する。
+    """
+
+    # X-0 が入力フォルダにあり、旧ルールで同じ番号になるメインが他に無い
+    TRUSTED = "trusted"
+    # X-0 は入力フォルダにあるが、旧ルールで同じ番号になるメインが他にもある
+    MAIN_SHARES_NUMBER = "main_shares_number"
+    # X-0 が入力フォルダに無い（同じ番号の修正前の行は別の PDF の行）
+    MAIN_NOT_IN_INPUT = "main_not_in_input"
+
+
+class InputMains:
+    """入力フォルダのメイン実践事例（処理済みかどうかを問わず全件）のファイル名から、
+    添付資料ごとの ``PreFixRowTrust`` を決める。
+    """
+
+    def __init__(self, main_file_names: Iterable[str]) -> None:
+        names = list(main_file_names)
+        self._numbers = {extract_management_number(name) for name in names}
+        self._legacy_number_counts = Counter(
+            extract_legacy_management_number(name) for name in names
+        )
+
+    def pre_fix_row_trust(self, attachment_mgmt: str) -> PreFixRowTrust:
+        """添付資料（``X-k``）のメイン ``X-0`` について、修正前の行を信用してよいか。"""
+        main_mgmt = main_number_for_attachment(attachment_mgmt)
+        if main_mgmt not in self._numbers:
+            return PreFixRowTrust.MAIN_NOT_IN_INPUT
+        legacy_key = extract_legacy_management_number(main_mgmt)
+        if self._legacy_number_counts[legacy_key] > 1:
+            return PreFixRowTrust.MAIN_SHARES_NUMBER
+        return PreFixRowTrust.TRUSTED
+
+
+def resolve_attachment_case(
+    sheets_module: Any,
+    master_records: list[Any],
+    case_map: dict[str, tuple[str, str, str]],
+    recorded_mains: RecordedMains,
+    attachment_mgmt: str,
+    *,
+    pre_fix_row_trust: PreFixRowTrust,
+) -> tuple[str, str, str, bool] | AttachmentPending:
+    """添付資料の出力先を、その添付資料が属するメイン実践事例から解決する。
+
+    添付資料 ``X-1``, ``X-2``… のメインは ``X-0``（``main_number_for_attachment``）。
+    次の順に探す:
+
+    1. この実行で処理したメイン（``case_map``）
+    2. 出力一覧の修正後の行（``recorded_mains.exact``。メイン自身の行）
+    3. 出力一覧の修正前の形式の行（``recorded_mains.legacy``）を旧ルールの番号
+       （``extract_legacy_management_number(X-0)``。``256-16-0`` はそのまま、
+       チーム実践 ``256-04-11-0`` は ``256-04-1``）で引く。その番号の行がメイン
+       自身の行だと言えるのは、メインが入力フォルダにあり、旧ルールで同じ番号に
+       なるメインが他に無いとき（``PreFixRowTrust.TRUSTED``）だけ。さらに行どうしで
+       出力先が一致していること（食い違えば None）。
+
+    その番号の修正前の行があるのにメイン自身の行だと言えなければ ``AMBIGUOUS``
+    （メインが入力フォルダに無い場合は、その行は別の PDF の行なので ``NOT_FOUND``）。
+    どこにも無ければ ``NOT_FOUND``。メインが今回初めて処理対象になった場合、その番号の
+    修正前の行は存在しない（あれば ``resolve_processed_keys`` がメインを処理済みと
+    判定している）。参加者マスターの管理番号は PDF の管理番号とは別の番号体系なので、
+    個人の推定には使わない。
+
+    医院名は参加者マスターの標準表記を優先し、そのときだけ
+    ``authoritative=True``（既存フォルダ名の同期リネームを許可。AI 抽出名へ
+    リネームしない、P-019）。
+
+    Args:
+        pre_fix_row_trust: 入力フォルダのメイン一覧から決めた、修正前の行の信用度
+            （``InputMains.pre_fix_row_trust``）。
+
+    Returns:
+        ``(医院番号, 医院名, 個人名, 医院名がマスター由来か)``、または保留の理由。
+    """
+    main_mgmt = main_number_for_attachment(attachment_mgmt)
+    legacy_key = extract_legacy_management_number(main_mgmt)
+    if main_mgmt in case_map:
+        clinic_number, clinic_name, person_name = case_map[main_mgmt]
+    elif main_mgmt in recorded_mains.exact:
+        clinic_name, person_name = recorded_mains.exact[main_mgmt]
+        clinic_number = extract_clinic_number(main_mgmt)
+    elif (
+        pre_fix_row_trust is not PreFixRowTrust.MAIN_NOT_IN_INPUT
+        and legacy_key in recorded_mains.legacy
+    ):
+        destination = recorded_mains.legacy[legacy_key]
+        if pre_fix_row_trust is not PreFixRowTrust.TRUSTED or destination is None:
+            return AttachmentPending.AMBIGUOUS
+        clinic_name, person_name = destination
+        clinic_number = extract_clinic_number(main_mgmt)
+    else:
+        return AttachmentPending.NOT_FOUND
+    clinic_name_from_master = sheets_module.lookup_clinic_name(
+        master_records, clinic_number,
+    )
+    if clinic_name_from_master:
+        return clinic_number, clinic_name_from_master, person_name, True
+    return clinic_number, clinic_name, person_name, False
+
+
+def log_attachment_pending(
+    logger: logging.Logger,
+    code: str,
+    file_name: str,
+    sheet_name: str,
+    reason: AttachmentPending,
+) -> None:
+    """「添付保留」の WARNING を出す（両モード共通の文言。どちらの理由もエラーではない）。
+
+    Args:
+        code: 添付資料の管理番号（``X-1`` など）。文言にはメインの ``X-0`` を出す。
+        reason: ``resolve_attachment_case`` が返した保留の理由。
+    """
+    main_mgmt = main_number_for_attachment(code)
+    if reason is AttachmentPending.AMBIGUOUS:
+        logger.warning(
+            f"添付資料を保留（エラーではありません）: メイン実践事例（管理番号 {main_mgmt}）は"
+            f"出力一覧「{sheet_name}」の修正前の形式の行（管理番号 "
+            f"{extract_legacy_management_number(main_mgmt)}）で処理済み扱いになっていて、"
+            f"出力先の個人フォルダを 1 つに決められません。正しい個人フォルダへ手動で"
+            f"コピーするか、README「増分処理（重複検知）」の手順でメインを再処理すると"
+            f"自動でコピーされます: {file_name}"
+        )
+        return
+    logger.warning(
+        f"添付資料を保留（エラーではありません）: 対応するメイン実践事例"
+        f"（管理番号 {main_mgmt}）が出力一覧「{sheet_name}」に"
+        f"まだありません。メインを同じ入力フォルダに入れて再実行すると自動で"
+        f"コピーされます: {file_name}"
+    )
 
 
 def resolve_clinic_name(
@@ -277,41 +488,6 @@ def resolve_clinic_name(
         f"医院番号={clinic_number}, AI 抽出={mask_name(clinic_name_from_ai)}"
     )
     return clinic_name_from_ai, False
-
-
-def resolve_case_via_master(
-    sheets_module: Any,
-    master_records: list[Any],
-    mgmt_num: str,
-    logger: logging.Logger,
-) -> tuple[str, str, str] | None:
-    """添付資料の出力先 ``(医院番号, 医院名, 個人名)`` を参加者マスターだけで解決する。
-
-    添付資料は通常、同一ラン内で処理されたメイン PDF の ``case_map`` から
-    出力先を引く。しかし (1) メインが過去ランで処理済みで、添付資料だけ後から
-    Drive に追加されたケース、(2) メイン記録後・添付コピー前にクラッシュして
-    再実行したケース、では ``case_map`` に対応エントリが無い。従来はここで
-    警告スキップ = **添付資料の恒久ロスト** になっていた。
-
-    参加者マスターは管理番号（個人単位 ``NNN-NN``）→ 医院名・参加者名を持つ
-    ため、メイン PDF の AI 抽出結果に依存せずマスターだけで出力先を解決できる。
-
-    Returns:
-        ``(医院番号, 医院名（マスター標準表記）, 個人名)``。マスターに管理番号
-        が未登録なら None（呼び出し側が従来通り警告スキップする）。
-    """
-    record = sheets_module.lookup_participant_by_management_number(
-        master_records, mgmt_num,
-    )
-    if record is None or not record.clinic_name:
-        return None
-    person_name = record.participant_name or "unknown_person"
-    logger.info(
-        f"添付資料の出力先を参加者マスターから解決: {mgmt_num} → "
-        f"({record.clinic_number}, {mask_name(record.clinic_name)}, "
-        f"{mask_name(person_name)})"
-    )
-    return (record.clinic_number, record.clinic_name, person_name)
 
 
 def distribute_team_copies(
@@ -352,7 +528,8 @@ def distribute_team_copies(
         sheets_module: sheets_client モジュール
         logger: ログ出力先
         master_records: ``read_master_records`` のスナップショット
-        reporter_mgmt_num: 報告者 PDF の管理番号（ファイル名冒頭 ``NNN-NN-N``）
+        reporter_mgmt_num: 報告者 PDF の管理番号（ファイル名冒頭のコード全体、
+            例 ``256-04-11-0``）
         file_path: コメント結合済み PDF のローカルパス
         file_name: Drive 上のファイル名（全メンバー共通・報告者分と同名）
         output_folder_id: 出力ルートフォルダの Drive ID
@@ -836,13 +1013,14 @@ def passthrough_attachment(
 
     AI 処理（テキスト抽出 / Claude API / コメントページ生成 / 結合）は一切
     せず、元 PDF のバイト列をそのまま再アップロードする。出力ファイル名は
-    元のまま（``make_output_filename`` は使わない）。添付資料はメインと同じ
-    管理番号 = 同じ医院番号なので、``find_or_create_clinic_folder`` 経由で
-    メインと同じ医院フォルダへコピーされる（P-019）。出力一覧シートには
-    「【添付資料】<元名>」で記録する。
+    元のまま（``make_output_filename`` は使わない）。出力先（医院・個人）は
+    呼び出し側が ``resolve_attachment_case`` でメイン（``X-0``）から解決済み。
+    出力一覧シートには、添付資料自身の管理番号（``X-1`` など）と
+    「【添付資料】<元名>」、G 列に元ファイル名を記録する。
 
     成功 / 失敗は ``stats``（``success`` / ``error``）にインプレース反映する。
-    例外はログを出して握りつぶす（per-item fail-soft）。
+    例外はログを出して握りつぶす（per-item fail-soft）。ただし Google の認証
+    切れ（``RefreshError``）は全件同じ失敗になるため握りつぶさず送出する（P-024）。
 
     Args:
         collect_draft: Gmail 下書き蓄積コールバック
@@ -877,6 +1055,7 @@ def passthrough_attachment(
             sample_name=f"【添付資料】{file_name}",
             drive_url=upload_result["webViewLink"],
             sheet_name=output_sheet_name,
+            source_file_name=file_name,
         )
 
         collect_draft(
@@ -891,6 +1070,8 @@ def passthrough_attachment(
         )
         stats["success"] += 1
 
+    except RefreshError:
+        raise
     except Exception as e:
         logger.error(
             f"添付資料処理エラー: {file_name} - {e}", exc_info=True

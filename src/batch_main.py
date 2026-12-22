@@ -4,7 +4,8 @@
 Claude APIで医院名・氏名・実践事例タイトル・コメントを抽出/生成、
 コメント付きPDFをDriveに「医院名/個人名/」階層で保存し、出力一覧シートに記録する。
 
-管理番号は実践事例 PDF のファイル名先頭（``NNN-NN-N`` 形式）から抽出する。
+管理番号は実践事例 PDF のファイル名先頭のコード全体（例 ``256-16-0`` /
+``256-04-03`` / ``256-04-11-0`` / CDC の ``001-01``）から抽出する。
 
 実行モード:
     1. プロファイル（``--profile <name>``）— ``profiles/<name>.yaml`` を読み込み、
@@ -141,9 +142,9 @@ def reconstruct_items_from_drive(
     安定生成するため、投入時と同じ ID を再現でき ``batch_results.json`` と突合できる。
 
     重複判定（処理済みスキップ）はここでは行わない。メイン PDF の重複は step4 の
-    CB-3 が管理番号で弾き、添付資料はメイン処理で構築する ``case_map`` で
-    glue されるため、回収時は「Drive にある全ファイル」を素直に再構築すればよい
-    （冪等性は step4 側が担保）。添付資料情報は step4 の ``_process_attachments``
+    CB-3 が管理番号で弾き、添付資料はメイン（``X-0``）の ``case_map`` /
+    出力一覧の記録で出力先を解決するため、回収時は「Drive にある全ファイル」を
+    素直に再構築すればよい（冪等性は step4 側が担保）。添付資料情報は step4 の ``_process_attachments``
     が disk から読むため、``batch_attachments.json`` もここで再構築する。
     """
     logger = setup_logging()
@@ -161,14 +162,11 @@ def reconstruct_items_from_drive(
         for f in main_files
     ]
 
-    # 添付資料は管理番号を持つものだけ（``_process_attachments`` が管理番号で
-    # case_map を引くため）。重複判定はかけない（step4 が冪等に処理する）。
+    # 添付資料は管理番号を持つものだけ（``_process_attachments`` が管理番号から
+    # メイン X-0 を引くため）。重複判定はかけない（step4 が冪等に処理する）。
+    input_mains = run_common.InputMains(f["name"] for f in main_files)
     attachment_records = [
-        {
-            "file_id": f["id"],
-            "file_name": f["name"],
-            "management_number": extract_management_number(f["name"]),
-        }
+        _attachment_record(f, input_mains)
         for f in attachment_files
         if extract_management_number(f["name"])
     ]
@@ -294,6 +292,35 @@ def _consume_prepare_outcome(
         })
 
 
+def _attachment_record(pdf_file: dict, input_mains: run_common.InputMains) -> dict:
+    """``batch_attachments.json`` に保存する添付資料 1 件分のレコード。
+
+    ``pre_fix_row_trust``: 出力一覧の修正前の形式の行を、この添付資料のメイン
+    （``X-0``）の行として信用してよいか（``run_common.PreFixRowTrust`` の値）。
+    Step4 には入力フォルダのメイン一覧が無いため、ここ（全メインの一覧がある時点）
+    で決めて保存する。
+    """
+    mgmt_num = extract_management_number(pdf_file["name"])
+    return {
+        "file_id": pdf_file["id"],
+        "file_name": pdf_file["name"],
+        "management_number": mgmt_num,
+        "pre_fix_row_trust": input_mains.pre_fix_row_trust(mgmt_num).value,
+    }
+
+
+def _stored_pre_fix_row_trust(record: dict) -> run_common.PreFixRowTrust:
+    """``batch_attachments.json`` のレコードから ``PreFixRowTrust`` を読む。
+
+    キーが無い・値が不明なレコード（旧バージョンが保存したもの）は、修正前の
+    行を信用しない側（``MAIN_NOT_IN_INPUT``。保留の理由は NOT_FOUND）に倒す。
+    """
+    try:
+        return run_common.PreFixRowTrust(record.get("pre_fix_row_trust"))
+    except ValueError:
+        return run_common.PreFixRowTrust.MAIN_NOT_IN_INPUT
+
+
 def step1_prepare(
     profile: ProfileConfig | RunConfig,
     test_count: int = 0,
@@ -302,9 +329,11 @@ def step1_prepare(
     """Step 1: 準備 — PDF取得・重複判定・テキスト抽出。
 
     増分処理（重複検知）対応:
-        管理番号（ファイル名先頭の ``NNN-NN-N``）をキーに、出力一覧シートに
-        既存の PDF はスキップ対象に分類し ``items`` に含めない（無条件、bypass
-        なし）。Batch API に投げない＝コスト削減になる。管理番号を持たない
+        管理番号（ファイル名先頭のコード全体）をキーに、出力一覧シートに
+        既存の PDF（修正前の切り詰めた管理番号の行に記録済みのものを含む、
+        ``run_common.resolve_processed_keys``）はスキップ対象に分類し
+        ``items`` に含めない（無条件、bypass なし）。Batch API に投げない＝
+        コスト削減になる。管理番号を持たない
         PDF も同様にスキップする（重複検知が原理的に不可能なため）。
         既に処理済みの PDF を再処理したい場合は、出力一覧シートの該当行を
         手動で削除すれば、その管理番号は「未処理」扱いに戻り次回実行で
@@ -358,8 +387,9 @@ def step1_prepare(
     # 重複判定（増分処理）— Batch API への投入前に実施する。
     # 管理番号はファイル名から取れるため、download / Claude 投入の前に分類できる。
     # 重複スキップは無条件（bypass なし）。再処理が必要なら出力シートの行を手動削除する。
-    processed = sheets_client.get_processed_management_numbers(
-        sheet_name=profile.output_sheet_name,
+    processed = run_common.resolve_processed_keys(
+        sheets_client, profile.output_sheet_name,
+        [f["name"] for f in main_files], logger,
     )
 
     skipped_records: list[dict] = []  # M-2: manifest 出力用
@@ -386,6 +416,9 @@ def step1_prepare(
     recorded_attachments = sheets_client.get_recorded_attachment_names(
         sheet_name=profile.output_sheet_name,
     )
+    # 入力フォルダのメイン全件（処理済みかどうかを問わない）。添付資料ごとに、
+    # 出力一覧の修正前の形式の行をメイン X-0 の行として信用してよいかを保存する。
+    input_mains = run_common.InputMains(f["name"] for f in main_files)
     attachment_records: list[dict] = []
     for pdf_file in attachment_files:
         file_name = pdf_file["name"]
@@ -393,7 +426,7 @@ def step1_prepare(
         if not mgmt_num:
             logger.warning(
                 f"管理番号をファイル名から抽出できないため添付資料をスキップ"
-                f"（先頭が NNN-NN-N / NNN-NN 形式でない）: {file_name}"
+                f"（先頭が 256-16-1 のような管理番号でない）: {file_name}"
             )
             continue
         if f"【添付資料】{file_name}" in recorded_attachments:
@@ -401,11 +434,7 @@ def step1_prepare(
                 f"記録済みのため添付資料をスキップ: {mgmt_num} ({file_name})"
             )
             continue
-        attachment_records.append({
-            "file_id": pdf_file["id"],
-            "file_name": file_name,
-            "management_number": mgmt_num,
-        })
+        attachment_records.append(_attachment_record(pdf_file, input_mains))
 
     items: list[dict] = []
     skip_extract_fail = 0  # M-2: テキスト抽出失敗を可視化
@@ -763,12 +792,13 @@ def step4_generate_pdfs(
 
     添付資料パススルー対応:
         メイン PDF の結果処理ループで管理番号 → ``(医院名, 個人名)`` の対応表
-        を構築する。ループ後、``batch_attachments.json`` を読み、各添付資料を
-        対応表で引いて、同じ管理番号のメインと同じ ``<医院名>/<個人名>/``
+        を構築する。ループ後、``batch_attachments.json`` を読み、各添付資料
+        （``X-1``…）をメイン（``X-0``）の対応表、無ければ出力一覧シートの
+        記録済みメインで引いて、メインと同じ ``<医院名>/<個人名>/``
         フォルダへ元ファイル名のままコピーし、出力一覧シートに記録する
-        （lessons.md P-016）。対応表に無い添付資料は警告つきでスキップする。
-        ``batch_attachments.json`` が存在しない（添付資料ゼロ）場合は何も
-        しない。
+        （lessons.md P-016）。メインが見つからない添付資料は「添付保留」
+        （エラーではない）として残す。``batch_attachments.json`` が存在
+        しない（添付資料ゼロ）場合は何もしない。
 
     Args:
         profile: 実行時設定（``ProfileConfig`` または ``RunConfig``）
@@ -799,9 +829,11 @@ def step4_generate_pdfs(
     # Step4 が途中クラッシュして再実行されたとき、前回 Step4 で書き込んだ行が
     # 加わって `processed` セットが拡大している可能性がある。Step1 を再実行
     # しない経路（--step pdfs 単独）でも、ここで再取得することで Drive/Sheets
-    # の重複書き込みを防ぐ（P-023）。
-    step4_processed = sheets_client.get_processed_management_numbers(
-        sheet_name=profile.output_sheet_name,
+    # の重複書き込みを防ぐ（P-023）。修正前の形式（管理番号を切り詰めて記録）の
+    # 行に記録済みの PDF も含める（CB-3 スキップと結果なし分岐の両方で使う）。
+    step4_processed = run_common.resolve_processed_keys(
+        sheets_client, profile.output_sheet_name,
+        [it.get("pdf_file_name", "") for it in items], logger,
     )
     if step4_processed:
         logger.info(
@@ -812,6 +844,7 @@ def step4_generate_pdfs(
     stats = {
         "success": 0, "error": 0, "missing": 0,
         "skip_already_processed": 0, "skip_unsubmitted": 0,
+        "skip_attachment_pending": 0,
     }
 
     # 添付資料パススルー用の対応表。メイン PDF の処理ループで構築し、
@@ -938,7 +971,8 @@ def step4_generate_pdfs(
             if not mgmt_num:
                 logger.warning(
                     f"管理番号をファイル名から抽出できません"
-                    f"（先頭が NNN-NN-N / NNN-NN 形式でない）: {pdf_file_name}"
+                    f"（先頭が 256-16-0 / 256-04-03 / 001-01 のような管理番号でない）: "
+                    f"{pdf_file_name}"
                 )
 
             # CB-3: Step4 開始時のスナップショットに mgmt_num が含まれていれば
@@ -1058,6 +1092,7 @@ def step4_generate_pdfs(
                                 sample_name=f"【チーム配布】{sample_title}",
                                 drive_url=member["drive_url"],
                                 sheet_name=profile.output_sheet_name,
+                                source_file_name=pdf_file_name,
                             )
                             clinic_recorder.record(
                                 member["clinic_number"],
@@ -1072,6 +1107,7 @@ def step4_generate_pdfs(
                         sample_name=sample_title,
                         drive_url=upload_result["webViewLink"],
                         sheet_name=profile.output_sheet_name,
+                        source_file_name=pdf_file_name,
                     )
                     # 医院フォルダURLシートに医院を記録（同一医院は 1 行のみ）。
                     clinic_recorder.record(
@@ -1115,8 +1151,8 @@ def step4_generate_pdfs(
                 stats["error"] += 1
 
         # ── 添付資料パススルー経路 ──
-        # batch_attachments.json を読み、各添付資料を case_map で引いて、同じ管理
-        # 番号のメインと同じ出力フォルダへ元ファイル名のままコピーする。AI 処理
+        # batch_attachments.json を読み、各添付資料（X-1…）をメイン（X-0）から
+        # 解決して、メインと同じ出力フォルダへ元ファイル名のままコピーする。AI 処理
         # （Claude API / コメントページ生成 / 結合）は一切しない。ファイルが
         # 存在しない（添付資料ゼロ）場合は何もしない。添付資料 PDF も同じ
         # session_outputs_dir / draft_items に蓄積される（同じ個人宛グループに合流）。
@@ -1135,12 +1171,17 @@ def step4_generate_pdfs(
         shutil.rmtree(session_outputs_dir, ignore_errors=True)
 
     total = stats["success"] + stats["error"] + stats["missing"]
+    # 添付保留（メイン未処理の添付資料）はエラーではないため、件数があるときだけ
+    # 別枠で示す。
+    pending = stats["skip_attachment_pending"]
+    pending_note = f" / 添付保留 {pending}件" if pending else ""
     logger.info(
         f"Step 4完了: 成功 {stats['success']}/{total}件, "
         f"エラー {stats['error']}/{total}件, "
         f"未取得 {stats['missing']}/{total}件 "
         f"(処理済みスキップ {stats['skip_already_processed']}件, "
         f"未投入スキップ {stats['skip_unsubmitted']}件)"
+        f"{pending_note}"
     )
 
     # 出力一覧シートの最終行に「完了」マーカーを 1 行追加（fail-soft）。
@@ -1151,6 +1192,7 @@ def step4_generate_pdfs(
             f"成功 {stats['success']}件 / "
             f"エラー {stats['error']}件 / "
             f"未取得 {stats['missing']}件"
+            f"{pending_note}"
         ),
         logger,
     )
@@ -1201,16 +1243,18 @@ def _process_attachments(
 
     AI 処理（Claude API / コメントページ生成 / 結合）は一切しない。元 PDF の
     バイト列をそのまま再アップロードし、出力一覧シートに「【添付資料】<元名>」
-    で記録する。``case_map`` に対応するメインが無い添付資料は警告スキップ。
-    添付資料はメインと同じ管理番号（= 同じ医院番号）なので、
-    ``find_or_create_clinic_folder`` 経由でメインと同じ医院フォルダへ
-    コピーされる（P-019）。
+    で記録する。出力先は添付資料（``X-1``…）のメイン（``X-0``）から
+    ``run_common.resolve_attachment_case`` で解決する（この実行の ``case_map``
+    → 出力一覧シートの記録済みメイン。修正前の形式の行は、レコードの
+    ``pre_fix_row_trust`` が ``trusted`` のときだけ）。見つからない添付資料は「添付保留」
+    （``stats['skip_attachment_pending']``、エラーではない）。
 
     Args:
         profile: 実行時設定（出力フォルダ ID / シート名を参照）
         case_map: メイン処理で構築した管理番号 →
             ``(医院番号, 医院名, 個人名)`` の対応表
-        stats: Step4 の統計 dict（``success`` / ``error`` をインプレース更新）
+        stats: Step4 の統計 dict（``success`` / ``error`` /
+            ``skip_attachment_pending`` をインプレース更新）
         master_records: Step4 開始時に読み込んだ参加者マスタースナップショット。
             メイン経路と共有する（毎回読まない）。
     """
@@ -1245,40 +1289,38 @@ def _process_attachments(
             pdf_path=pdf_path,
         )
 
+    # 過去の実行で記録済みのメイン（添付資料だけが後から追加されたケース用）。
+    # 添付資料ループの前に 1 回だけ読む。
+    recorded_mains = sheets_client.get_recorded_main_destinations(
+        sheet_name=profile.output_sheet_name,
+    )
+
     logger.info(f"--- 添付資料パススルー: {len(attachment_records)}件 ---")
     for record in attachment_records:
         file_id = record["file_id"]
         file_name = record["file_name"]
-        mgmt_num = record["management_number"]
-
-        case = case_map.get(mgmt_num)
-        if case is None:
-            # メインが同一ラン内で処理されていない（過去ラン処理済み +
-            # 添付だけ後から追加、等）。参加者マスターだけで出力先を解決する
-            # フォールバック（メイン非依存・恒久ロスト防止）。
-            case = run_common.resolve_case_via_master(
-                sheets_client, master_records, mgmt_num, logger,
-            )
-        if case is None:
+        # 管理番号はファイル名から求め直す（旧バージョンが batch_attachments.json
+        # に保存した切り詰めた値は使わない）。
+        mgmt_num = extract_management_number(file_name)
+        if not mgmt_num:
             logger.warning(
-                f"対応するメイン実践事例 PDF がこの実行で処理されておらず、"
-                f"参加者マスターにも管理番号 {mgmt_num} が未登録のため"
-                f"スキップ: {file_name}"
+                f"管理番号をファイル名から抽出できないため添付資料をスキップ"
+                f"（先頭が 256-16-1 のような管理番号でない）: {file_name}"
             )
-            stats["error"] += 1
             continue
 
-        # case_map は (医院番号, 医院名, 個人名)。医院名はメイン処理ループで
-        # 既に参加者マスター標準化済み（未登録時は AI 抽出値）。添付資料は
-        # ``find_or_create_clinic_folder`` 経由でメインと同じ医院フォルダへ
-        # コピーされる。
-        clinic_number, clinic_name, person_name = case
-        # 添付資料も同じ医院フォルダへ入る。医院名がマスター由来（確定名）なら
-        # 既存フォルダ名を確定名へ同期する。メイン PDF 処理で同期済みでも、
-        # Step4 単独再実行等の順序差異に備えてここでも再判定する。
-        clinic_name_authoritative = bool(
-            sheets_client.lookup_clinic_name(master_records, clinic_number)
+        resolved = run_common.resolve_attachment_case(
+            sheets_client, master_records, case_map, recorded_mains, mgmt_num,
+            pre_fix_row_trust=_stored_pre_fix_row_trust(record),
         )
+        if isinstance(resolved, run_common.AttachmentPending):
+            run_common.log_attachment_pending(
+                logger, mgmt_num, file_name, profile.output_sheet_name, resolved,
+            )
+            stats["skip_attachment_pending"] += 1
+            continue
+
+        clinic_number, clinic_name, person_name, authoritative = resolved
         run_common.passthrough_attachment(
             drive_module=drive_client,
             sheets_module=sheets_client,
@@ -1294,13 +1336,22 @@ def _process_attachments(
             output_folder_id=profile.output_folder_id,
             output_sheet_name=profile.output_sheet_name,
             session_outputs_dir=session_outputs_dir,
-            clinic_name_authoritative=clinic_name_authoritative,
+            # マスター由来の確定名なら既存フォルダ名の同期を許可
+            clinic_name_authoritative=authoritative,
         )
         # ドラフト OFF なら添付コピーの一時ファイルも逐次削除（ディスク滞留防止）。
         if not keep_outputs:
             shutil.rmtree(
                 session_outputs_dir / f"attach_{file_id}", ignore_errors=True,
             )
+
+
+def _has_queued_attachments() -> bool:
+    """``batch_attachments.json`` にパススルー予約済みの添付資料があるか。"""
+    attachments_file = LOGS_DIR / _BATCH_ATTACHMENTS_FILE
+    return attachments_file.exists() and bool(
+        json.loads(attachments_file.read_text())
+    )
 
 
 def _mark_batches_done(target_sheet_name: str, batch_ids: list[str]) -> None:
@@ -1472,7 +1523,16 @@ def run(
     # results ブロックが ``batch_id.txt``（存在しない）を読もうとして
     # FileNotFoundError で赤ランになっていた。正常終了する（入力フォルダが
     # 空のケースも同じ経路。警告は step1 が表示済み）。
+    # ただし step1 が添付資料をパススルー予約していれば（メインは処理済みで
+    # 添付資料だけ後から追加された等）、Step4 の添付資料経路だけ走らせてから
+    # 終了する（以前は予約した添付資料が黙って捨てられていた）。
     if step == "all" and items is not None and not items:
+        if _has_queued_attachments():
+            logger.info(
+                "新規メインは 0 件です。予約済みの添付資料だけをコピーします"
+            )
+            step4_generate_pdfs(cfg, {}, items=[])
+            return
         logger.info(
             "新規処理対象が 0 件のため、以降のステップをスキップして正常終了"
             "します"

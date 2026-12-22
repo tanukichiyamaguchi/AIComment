@@ -10,8 +10,9 @@
 従来の ``DRIVE_FOLDER_ID`` / ``DRIVE_OUTPUT_FOLDER_ID`` /
 ``OUTPUT_SHEET_NAME="出力一覧"`` をそのまま参照する。
 
-管理番号は採番せず、実践事例 PDF のファイル名先頭（``NNN-NN-N`` 形式）から
-抽出する（``src.utils.extract_management_number`` を参照）。
+管理番号は採番せず、実践事例 PDF のファイル名先頭のコード全体（例 ``256-16-0`` /
+``256-04-03`` / ``256-04-11-0``）から抽出する（``src.utils.extract_management_number``
+を参照）。
 """
 
 from __future__ import annotations

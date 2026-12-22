@@ -39,6 +39,7 @@ class TestAppendOutputRecord(unittest.TestCase):
             spreadsheet_id="sheet_id_xxx",
             sheet_name="出力一覧",
             processed_at="2026-05-01 12:00:00",
+            source_file_name="000001【B3】実践事例_新患獲得.pdf",
         )
 
         # addSheet が呼ばれた
@@ -49,15 +50,18 @@ class TestAppendOutputRecord(unittest.TestCase):
 
         # ヘッダー書き込み + データ追加 の両方が values.update / values.append で呼ばれた
         update_call = service.spreadsheets.return_value.values.return_value.update.call_args
-        self.assertIn("出力一覧!A1:F1", update_call.kwargs["range"])
+        self.assertIn("出力一覧!A1:G1", update_call.kwargs["range"])
         header_values = update_call.kwargs["body"]["values"][0]
         self.assertEqual(
             header_values,
-            ["管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時"],
+            [
+                "管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時",
+                "元ファイル名",
+            ],
         )
 
         append_call = service.spreadsheets.return_value.values.return_value.append.call_args
-        self.assertIn("出力一覧!A:F", append_call.kwargs["range"])
+        self.assertIn("出力一覧!A:G", append_call.kwargs["range"])
         appended_row = append_call.kwargs["body"]["values"][0]
         self.assertEqual(
             appended_row,
@@ -68,17 +72,16 @@ class TestAppendOutputRecord(unittest.TestCase):
                 "新患獲得.pdf",
                 "https://drive.google.com/file/d/abc/view",
                 "2026-05-01 12:00:00",
+                "000001【B3】実践事例_新患獲得.pdf",
             ],
         )
 
     @patch("src.sheets_client.get_sheets_service")
     def test_skips_sheet_creation_when_already_exists(self, mock_get_service):
         service = _build_service_with_sheets(["Sheet1", "出力一覧"])
-        # ヘッダーが既にあると見せかける
+        # ヘッダー（7 列）が既にあると見せかける
         service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
-            "values": [
-                ["管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時"]
-            ]
+            "values": [list(sheets_client._OUTPUT_HEADER)]
         }
         mock_get_service.return_value = service
 
@@ -130,8 +133,8 @@ class TestAppendOutputRecord(unittest.TestCase):
                 )
 
     @patch("src.sheets_client.get_sheets_service")
-    def test_appends_six_columns_with_management_number(self, mock_get_service):
-        """append_output_record が 6 項目（管理番号含む）で書き込むことを検証。"""
+    def test_appends_seven_columns_with_source_file_name(self, mock_get_service):
+        """append_output_record が 7 項目（管理番号・G 列の元ファイル名含む）で書き込む。"""
         service = _build_service_with_sheets(["出力一覧"])
         service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
             "values": [["管理番号"]]
@@ -147,20 +150,97 @@ class TestAppendOutputRecord(unittest.TestCase):
             spreadsheet_id="sid",
             sheet_name="出力一覧",
             processed_at="2026-05-17 10:00:00",
+            source_file_name="256-04-03【B3】読書_感想.pdf",
         )
 
         append_call = service.spreadsheets.return_value.values.return_value.append.call_args
+        self.assertEqual(append_call.kwargs["range"], "出力一覧!A:G")
         appended_row = append_call.kwargs["body"]["values"][0]
-        self.assertEqual(len(appended_row), 6)
+        self.assertEqual(len(appended_row), 7)
         self.assertEqual(appended_row[0], "000123")
         self.assertEqual(appended_row[1], "クリニック")
         self.assertEqual(appended_row[2], "山田")
         self.assertEqual(appended_row[3], "title.pdf")
         self.assertEqual(appended_row[4], "https://drive.example/view")
         self.assertEqual(appended_row[5], "2026-05-17 10:00:00")
+        self.assertEqual(appended_row[6], "256-04-03【B3】読書_感想.pdf")
         # RAW で書き込むこと。USER_ENTERED だと処理日時が日付シリアル値に
         # 変換され、生の数値（46163.23... 等）として表示されてしまう。
         self.assertEqual(append_call.kwargs["valueInputOption"], "RAW")
+
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_source_file_name_defaults_to_blank(self, mock_get_service):
+        """``source_file_name`` 省略時は G 列が空文字（7 項目は維持）。"""
+        service = _build_service_with_sheets(["出力一覧"])
+        service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
+            "values": [list(sheets_client._OUTPUT_HEADER)]
+        }
+        mock_get_service.return_value = service
+
+        sheets_client.append_output_record(
+            management_number="256-16-0", clinic_name="A", person_name="B",
+            sample_name="x", drive_url="url", spreadsheet_id="sid",
+            sheet_name="出力一覧", processed_at="2026-05-17",
+        )
+
+        append_call = service.spreadsheets.return_value.values.return_value.append.call_args
+        self.assertEqual(append_call.kwargs["body"]["values"][0][6], "")
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_extends_old_six_column_header_with_source_file_name(
+        self, mock_get_service
+    ):
+        """修正前の 6 列ヘッダーそのままのタブには G 列の見出し（A1:G1）を足す。"""
+        service = _build_service_with_sheets(["出力一覧"])
+        service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
+            "values": [
+                ["管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時"]
+            ]
+        }
+        mock_get_service.return_value = service
+
+        sheets_client.append_output_record(
+            management_number="256-16-0", clinic_name="A", person_name="B",
+            sample_name="x", drive_url="url", spreadsheet_id="sid",
+            sheet_name="出力一覧", processed_at="2026-05-17",
+            source_file_name="256-16-0【B3】実践事例_x.pdf",
+        )
+
+        service.spreadsheets.return_value.batchUpdate.assert_not_called()
+        update = service.spreadsheets.return_value.values.return_value.update
+        update.assert_called_once()
+        self.assertEqual(update.call_args.kwargs["range"], "出力一覧!A1:G1")
+        self.assertEqual(
+            update.call_args.kwargs["body"]["values"][0],
+            list(sheets_client._OUTPUT_HEADER),
+        )
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_never_touches_edited_header(self, mock_get_service):
+        """運用者が編集したヘッダー（旧 6 列と完全一致しない）は書き換えない。"""
+        edited_headers = [
+            ["管理番号", "医院名", "個人名", "実践事例名", "Drive URL", "処理日時", "メモ"],
+            ["管理番号", "医院", "個人名", "実践事例名", "Drive URL", "処理日時"],
+            ["管理番号", "医院名", "個人名", "実践事例名", "Drive URL"],
+        ]
+        for header in edited_headers:
+            with self.subTest(header=header):
+                sheets_client._reset_ensured_sheets_cache()
+                sheets_client.reset_service_cache()
+                service = _build_service_with_sheets(["出力一覧"])
+                service.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
+                    "values": [header]
+                }
+                mock_get_service.return_value = service
+
+                sheets_client.append_output_record(
+                    management_number="256-16-0", clinic_name="A", person_name="B",
+                    sample_name="x", drive_url="url", spreadsheet_id="sid",
+                    sheet_name="出力一覧", processed_at="2026-05-17",
+                )
+
+                service.spreadsheets.return_value.values.return_value.update.assert_not_called()
 
 
 class TestGetProcessedManagementNumbers(unittest.TestCase):
@@ -384,18 +464,18 @@ class TestAppendClinicFolderRecord(unittest.TestCase):
                 )
 
     @patch("src.sheets_client.get_sheets_service")
-    def test_does_not_break_output_sheet_six_column_header(
+    def test_does_not_break_output_sheet_seven_column_header(
         self, mock_get_service
     ):
-        """医院シート（3 列）作成は出力一覧シート（6 列）ヘッダーを壊さない。
+        """医院シート（3 列）作成は出力一覧シート（7 列）ヘッダーを壊さない。
 
         汎用ヘルパー ``_ensure_sheet_with_header`` が列数をヘッダー長から
-        決めるため、医院シートは A1:C1、出力一覧シートは A1:F1 と独立する。
+        決めるため、医院シートは A1:C1、出力一覧シートは A1:G1 と独立する。
         """
         service = _build_service_with_sheets(["出力一覧"])
         mock_get_service.return_value = service
 
-        # 出力一覧シートに 1 行追記 → ヘッダーは 6 列
+        # 出力一覧シートに 1 行追記 → ヘッダーは 7 列
         sheets_client.append_output_record(
             management_number="001-01-0",
             clinic_name="A",
@@ -407,8 +487,8 @@ class TestAppendClinicFolderRecord(unittest.TestCase):
             processed_at="2026-05-21",
         )
         output_update = service.spreadsheets.return_value.values.return_value.update.call_args
-        self.assertEqual(len(output_update.kwargs["body"]["values"][0]), 6)
-        self.assertIn("A1:F1", output_update.kwargs["range"])
+        self.assertEqual(len(output_update.kwargs["body"]["values"][0]), 7)
+        self.assertIn("A1:G1", output_update.kwargs["range"])
 
     @patch("src.sheets_client.get_sheets_service")
     def test_append_clinic_folder_record_passes_num_retries(
@@ -2020,6 +2100,198 @@ class TestGetRecordedAttachmentNames(unittest.TestCase):
             spreadsheet_id="ssid", sheet_name="出力一覧",
         )
         self.assertEqual(result, set())
+
+
+
+def _output_rows_service(rows: list[list[str]], has_sheet: bool = True) -> MagicMock:
+    """出力一覧タブの有無と values.get の行を持つ Sheets サービスのモック。"""
+    service = MagicMock()
+    titles = ["出力一覧"] if has_sheet else ["別シート"]
+    service.spreadsheets.return_value.get.return_value.execute.return_value = {
+        "sheets": [{"properties": {"title": t}} for t in titles]
+    }
+    service.spreadsheets.return_value.values.return_value.get.return_value \
+        .execute.return_value = {"values": rows}
+    return service
+
+
+class TestGetLegacyManagementNumbers(unittest.TestCase):
+    """``get_legacy_management_numbers``: 修正前の形式で記録された行の A 列。"""
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_returns_rows_whose_a_is_not_reproduced_by_g(self, mock_get_service):
+        """G 列から A 列が再現できない行（G 空・メモ・切り詰めたままの A）だけを返す。"""
+        service = _output_rows_service([
+            # 修正前の行（G 列なし）: 256-04-03 を 256-04-0 として記録していた
+            ["256-04-0", "A歯科", "甲", "読書感想", "url", "2026-11-01"],
+            # 修正前の行（G 列が空文字）
+            ["256-04-1", "A歯科", "甲", "チーム実践", "url", "2026-11-01", ""],
+            # 運用者のメモが G 列に入った行
+            ["256-05-0", "A歯科", "甲", "x", "url", "2026-11-01", "メモ"],
+            # G 列を手で埋めたが A 列は切り詰めたまま
+            ["256-06-0", "A歯科", "甲", "x", "url", "2026-11-01",
+             "256-06-03【B3】読書_感想.pdf"],
+            # 修正後の行（G から A が再現できる）
+            ["256-04-03", "A歯科", "甲", "読書感想", "url", "2026-12-01",
+             "256-04-03【B3】読書_感想.pdf"],
+            ["256-16-1", "A歯科", "甲", "【添付資料】256-16-1【添付資料】補足.pdf", "url",
+             "2026-12-01", "256-16-1【添付資料】補足.pdf"],
+            # 空行・A 列空
+            [],
+            ["", "", "", "", "", "", ""],
+        ])
+        mock_get_service.return_value = service
+
+        result = sheets_client.get_legacy_management_numbers(
+            spreadsheet_id="sid", sheet_name="出力一覧",
+        )
+
+        self.assertEqual(result, {"256-04-0", "256-04-1", "256-05-0", "256-06-0"})
+        get_call = service.spreadsheets.return_value.values.return_value.get.call_args
+        self.assertEqual(get_call.kwargs["range"], "出力一覧!A2:G")
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_empty_when_sheet_missing(self, mock_get_service):
+        service = _output_rows_service([], has_sheet=False)
+        mock_get_service.return_value = service
+
+        result = sheets_client.get_legacy_management_numbers(
+            spreadsheet_id="sid", sheet_name="出力一覧",
+        )
+
+        self.assertEqual(result, set())
+        service.spreadsheets.return_value.values.return_value.get.assert_not_called()
+
+
+class TestGetRecordedMainDestinations(unittest.TestCase):
+    """``get_recorded_main_destinations``: 記録済みメインの (医院名, 個人名)。
+
+    修正後の行（G 列の元ファイル名から A 列が再現できる）は ``exact``、それ以外
+    （修正前の形式の行）は ``legacy`` に分ける。修正前の行の A 列は切り詰めた番号の
+    ことがあり別のファイルの行かもしれないため、同じ番号の行どうしで出力先が
+    食い違えば None（1 つに決められない）にする。
+    """
+
+    def _get(self, mock_get_service, rows):
+        service = _output_rows_service(rows)
+        mock_get_service.return_value = service
+        result = sheets_client.get_recorded_main_destinations(
+            spreadsheet_id="sid", sheet_name="出力一覧",
+        )
+        return service, result
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_returns_main_rows_only(self, mock_get_service):
+        """添付資料・チーム配布・完了マーカーの行を除き、メインの行だけを返す。"""
+        service, result = self._get(mock_get_service, [
+            ["256-16-0", "A歯科", "甲 太郎", "実践事例タイトル", "url", "t",
+             "256-16-0【B3】実践事例_x.pdf"],
+            ["256-16-1", "A歯科", "甲 太郎", "【添付資料】256-16-1【添付資料】補足.pdf", "url",
+             "t", "256-16-1【添付資料】補足.pdf"],
+            ["256-04-11-0", "B歯科", "乙 花子", "チーム実践タイトル", "url", "t",
+             "256-04-11-0【B3】チーム実践_x.pdf"],
+            ["256-04-11-0", "C歯科", "丙 次郎", "【チーム配布】チーム実践タイトル", "url",
+             "t", "256-04-11-0【B3】チーム実践_x.pdf"],
+            # 修正前の形式の添付資料・チーム配布の行も除く
+            ["256-17-1", "D歯科", "丁", "【添付資料】256-17-1【添付資料】補足.pdf", "url", "t"],
+            ["256-04-1", "E歯科", "戊", "【チーム配布】チーム実践タイトル", "url", "t"],
+            ["完了", "2026-12-01 10:00:00", "成功 3件 / エラー 0件", "", "", ""],
+            [],
+        ])
+
+        self.assertEqual(result, sheets_client.RecordedMains(
+            exact={
+                "256-16-0": ("A歯科", "甲 太郎"),
+                "256-04-11-0": ("B歯科", "乙 花子"),
+            },
+            legacy={},
+        ))
+        get_call = service.spreadsheets.return_value.values.return_value.get.call_args
+        self.assertEqual(get_call.kwargs["range"], "出力一覧!A2:G")
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_splits_exact_and_pre_fix_rows(self, mock_get_service):
+        """G 列から A 列が再現できない行（G 空・メモ・切り詰めたままの A）は legacy。"""
+        _, result = self._get(mock_get_service, [
+            # 修正前の行（G 列なし）: メイン 256-16-0 自身の行
+            ["256-16-0", "A歯科", "甲 太郎", "実践事例タイトル", "url", "t"],
+            # 修正前の行: 宿題 256-04-03 を 256-04-0 として記録
+            ["256-04-0", "B歯科", "乙 花子", "読書感想", "url", "t", ""],
+            # 修正前の行: チーム実践 256-04-11-0 を 256-04-1 として記録
+            ["256-04-1", "C歯科", "丙 次郎", "チーム実践タイトル", "url", "t"],
+            # G 列を手で埋めたが A 列は切り詰めたまま
+            ["256-05-0", "D歯科", "丁", "読書感想", "url", "t", "256-05-03【B3】読書_感想.pdf"],
+            # 修正後の行
+            ["256-17-0", "E歯科", "戊", "実践事例タイトル", "url", "t",
+             "256-17-0【B3】実践事例_x.pdf"],
+        ])
+
+        self.assertEqual(result.exact, {"256-17-0": ("E歯科", "戊")})
+        self.assertEqual(result.legacy, {
+            "256-16-0": ("A歯科", "甲 太郎"),
+            "256-04-0": ("B歯科", "乙 花子"),
+            "256-04-1": ("C歯科", "丙 次郎"),
+            "256-05-0": ("D歯科", "丁"),
+        })
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_pre_fix_rows_that_disagree_are_ambiguous(self, mock_get_service):
+        """同じ番号の修正前の行どうしで出力先が食い違えば None、一致すればその出力先。
+
+        run 139 の形: 宿題 260-01-01 と 260-01-07（同じ人）と チーム実践 260-01-04-0
+        （別の人）が、どれも A=260-01-0 で記録されている。
+        """
+        with self.assertLogs("jissen_comment", level="INFO") as log_ctx:
+            _, result = self._get(mock_get_service, [
+                ["260-01-0", "A歯科", "甲 太郎", "パートナー", "url", "t"],
+                ["260-01-0", "A歯科", "甲 太郎", "読書", "url", "t"],
+                ["260-01-0", "A歯科", "乙 花子", "チーム実践", "url", "t"],
+                # 一致する 2 行 → その出力先
+                ["145-01-0", "B歯科", "丙 次郎", "実践事例", "url", "t"],
+                ["145-01-0", "B歯科", "丙 次郎", "医院見学", "url", "t"],
+                # 食い違いの後に一致する行が来ても None のまま
+                ["110-01-0", "C歯科", "丁", "実践事例", "url", "t"],
+                ["110-01-0", "C歯科", "戊", "読書", "url", "t"],
+                ["110-01-0", "C歯科", "丁", "読書", "url", "t"],
+            ])
+
+        self.assertEqual(result.legacy, {
+            "260-01-0": None,
+            "145-01-0": ("B歯科", "丙 次郎"),
+            "110-01-0": None,
+        })
+        self.assertEqual(result.exact, {})
+        self.assertIn(
+            "Sheets: 記録済みメイン実践事例 0件 + 修正前の形式の行の番号 3件"
+            "（うち出力先が食い違う番号 2件）を取得 (出力一覧)",
+            [r.getMessage() for r in log_ctx.records],
+        )
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_pads_short_rows_and_exact_last_row_wins(self, mock_get_service):
+        """列が欠けた行は空文字で補い、修正後の行の同じ管理番号は後の行を採用する。"""
+        _, result = self._get(mock_get_service, [
+            ["256-16-0", "旧歯科", "甲 太郎", "タイトル", "url", "t",
+             "256-16-0【B3】実践事例_x.pdf"],
+            ["256-16-0", "A歯科", "甲 太郎", "タイトル（再処理）", "url", "t",
+             "256-16-0【B3】実践事例_x.pdf"],
+            ["256-17-0", "A歯科"],
+        ])
+
+        self.assertEqual(result.exact, {"256-16-0": ("A歯科", "甲 太郎")})
+        self.assertEqual(result.legacy, {"256-17-0": ("A歯科", "")})
+
+    @patch("src.sheets_client.get_sheets_service")
+    def test_empty_when_sheet_missing(self, mock_get_service):
+        service = _output_rows_service([], has_sheet=False)
+        mock_get_service.return_value = service
+
+        result = sheets_client.get_recorded_main_destinations(
+            spreadsheet_id="sid", sheet_name="出力一覧",
+        )
+
+        self.assertEqual(result, sheets_client.RecordedMains(exact={}, legacy={}))
+        service.spreadsheets.return_value.values.return_value.get.assert_not_called()
 
 
 class TestLookupParticipantByManagementNumber(unittest.TestCase):

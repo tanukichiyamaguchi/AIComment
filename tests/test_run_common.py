@@ -3,7 +3,10 @@
 対象:
     - ``_chunk_paths_by_size`` / ``_create_draft_with_size_guard``:
       Gmail 25MB/メッセージ上限の添付分割
-    - ``resolve_case_via_master``: 添付資料のメイン非依存ルーティング
+    - ``InputMains`` / ``resolve_attachment_case`` / ``log_attachment_pending``:
+      添付資料（X-k）をメイン（X-0）の出力先へ振り分ける / 添付保留の通知
+    - ``resolve_processed_keys``: 修正前の形式の行を考慮した処理済み判定
+    - ``passthrough_attachment``: G 列（元ファイル名）と認証エラーの扱い
 """
 
 from __future__ import annotations
@@ -14,10 +17,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from google.auth.exceptions import RefreshError
+
 from src import run_common
-from src.sheets_client import MasterRecord
+from src.run_common import AttachmentPending, InputMains, PreFixRowTrust
+from src.sheets_client import MasterRecord, RecordedMains
 
 _logger = logging.getLogger("jissen_comment")
+
+TRUSTED = PreFixRowTrust.TRUSTED
+SHARED = PreFixRowTrust.MAIN_SHARES_NUMBER
+ABSENT = PreFixRowTrust.MAIN_NOT_IN_INPUT
 
 
 def _write_file(directory: Path, name: str, size: int) -> Path:
@@ -135,51 +145,396 @@ class TestCreateDraftWithSizeGuard(unittest.TestCase):
         gmail.create_draft.assert_not_called()
 
 
-class TestResolveCaseViaMaster(unittest.TestCase):
-    """添付資料のメイン非依存ルーティング（恒久ロスト防止）。"""
+def _recorded(
+    exact: dict[str, tuple[str, str]] | None = None,
+    legacy: dict[str, tuple[str, str] | None] | None = None,
+) -> RecordedMains:
+    return RecordedMains(exact=exact or {}, legacy=legacy or {})
 
-    def _sheets_with_record(self, record: MasterRecord | None) -> MagicMock:
+
+class TestInputMains(unittest.TestCase):
+    """入力フォルダのメイン一覧から、修正前の行を信用してよいか（PreFixRowTrust）を決める。"""
+
+    def test_trusted_when_main_is_the_only_one_with_its_short_number(self):
+        mains = InputMains([
+            "256-16-0【B4】実践_事例.pdf",
+            "256-15-01【B4】宿題.pdf",
+            "256-04-11-0【チーム】実践.pdf",
+            "256-04-03【B3】読書_感想.pdf",
+        ])
+        for code in ("256-16-1", "256-16-2", "256-04-11-1"):
+            with self.subTest(code=code):
+                self.assertIs(mains.pre_fix_row_trust(code), TRUSTED)
+
+    def test_main_not_in_input(self):
+        """run 139 の 260-01-1: 入力に 260-01-0 は無く、同じ短い番号の宿題だけがある。"""
+        mains = InputMains([
+            "260-01-01【B4】宿題.pdf", "260-01-04-0【チーム】実践.pdf", "260-01-07【B4】宿題.pdf",
+        ])
+        self.assertIs(mains.pre_fix_row_trust("260-01-1"), ABSENT)
+
+    def test_main_shares_short_number_with_another_main(self):
+        cases = {
+            # メイン 145-01-0 と宿題 145-01-07 はどちらも 145-01-0
+            "145-01-1": ["145-01-0【B4】実践.pdf", "145-01-07【B4】宿題.pdf"],
+            # チーム実践 256-04-11-0 と宿題 256-04-12 はどちらも 256-04-1
+            "256-04-11-1": ["256-04-11-0【チーム】実践.pdf", "256-04-12【B3】宿題.pdf"],
+            # チーム実践 110-01-04-0 と宿題 110-01-01 はどちらも 110-01-0
+            "110-01-04-1": ["110-01-04-0【チーム】実践.pdf", "110-01-01【B4】宿題.pdf"],
+            # 同じ管理番号のファイルが 2 つ（どちらの行か決められない）
+            "256-16-1": ["256-16-0【B4】実践.pdf", "256-16-0【B4】実践_再提出.pdf"],
+        }
+        for code, names in cases.items():
+            with self.subTest(code=code):
+                self.assertIs(InputMains(names).pre_fix_row_trust(code), SHARED)
+
+
+class TestResolveAttachmentCase(unittest.TestCase):
+    """添付資料（X-k）の出力先をメイン（X-0）から解決する。"""
+
+    def _sheets(self, master_clinic_name: str = "") -> MagicMock:
         sheets = MagicMock()
-        sheets.lookup_participant_by_management_number.return_value = record
+        sheets.lookup_clinic_name.return_value = master_clinic_name
         return sheets
 
-    def test_resolves_from_master(self):
-        record = MasterRecord(
-            management_number="001-01", clinic_name="山田歯科",
-            participant_name="田中太郎", venue="東京", email="a@example.com",
-        )
-        sheets = self._sheets_with_record(record)
-        case = run_common.resolve_case_via_master(
-            sheets, [record], "001-01-0", _logger,
-        )
-        self.assertEqual(case, ("001", "山田歯科", "田中太郎"))
-
-    def test_none_when_master_missing(self):
-        sheets = self._sheets_with_record(None)
-        self.assertIsNone(
-            run_common.resolve_case_via_master(sheets, [], "999-99-9", _logger)
+    def _resolve(self, case_map, recorded, code, *, trust, sheets=None,
+                 master_records=None):
+        return run_common.resolve_attachment_case(
+            sheets or self._sheets(), master_records or [], case_map, recorded, code,
+            pre_fix_row_trust=trust,
         )
 
-    def test_none_when_clinic_name_empty(self):
-        record = MasterRecord(
-            management_number="001-01", clinic_name="",
-            participant_name="田中太郎", venue="", email="",
-        )
-        sheets = self._sheets_with_record(record)
-        self.assertIsNone(
-            run_common.resolve_case_via_master(sheets, [record], "001-01-0", _logger)
+    def test_attachment_routes_to_its_x0_main_in_this_run(self):
+        """``256-16-2`` は今回処理したメイン ``256-16-0`` の出力先へ。"""
+        case_map = {"256-16-0": ("256", "AI抽出歯科", "甲 太郎")}
+        for code in ("256-16-1", "256-16-2", "256-16-5"):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    self._resolve(case_map, _recorded(), code, trust=TRUSTED),
+                    ("256", "AI抽出歯科", "甲 太郎", False),
+                )
+
+    def test_four_segment_attachment_beats_sibling_mains(self):
+        """``256-04-11-1`` は ``256-04-11-0`` へ（同じ ``256-04`` の宿題メインではない）。"""
+        case_map = {
+            "256-04-01": ("256", "A歯科", "乙 花子"),
+            "256-04-03": ("256", "A歯科", "乙 花子"),
+            "256-04-11-0": ("256", "A歯科", "丙 次郎"),
+        }
+        self.assertEqual(
+            self._resolve(case_map, _recorded(), "256-04-11-1", trust=TRUSTED),
+            ("256", "A歯科", "丙 次郎", False),
         )
 
-    def test_fallback_person_name_when_empty(self):
-        record = MasterRecord(
-            management_number="001-01", clinic_name="山田歯科",
-            participant_name="", venue="", email="",
+    def test_history_main_via_output_sheet(self):
+        """メインが過去の実行で処理済みなら出力一覧の記録から解決（医院番号は X-0 から）。
+
+        修正後の行（メイン自身の行）は、メインが入力フォルダに無くても使う。
+        """
+        recorded = _recorded(exact={"39242-01-0": ("記録歯科", "丁 三郎")})
+        self.assertEqual(
+            self._resolve({}, recorded, "39242-01-1", trust=ABSENT),
+            ("39242", "記録歯科", "丁 三郎", False),
         )
-        sheets = self._sheets_with_record(record)
-        case = run_common.resolve_case_via_master(
-            sheets, [record], "001-01-0", _logger,
+
+    def test_this_run_main_takes_precedence_over_history(self):
+        case_map = {"256-16-0": ("256", "今回歯科", "甲 太郎")}
+        recorded = _recorded(
+            exact={"256-16-0": ("過去歯科", "甲 太郎")},
+            legacy={"256-16-0": ("修正前歯科", "甲 太郎")},
         )
-        self.assertEqual(case, ("001", "山田歯科", "unknown_person"))
+        resolved = self._resolve(case_map, recorded, "256-16-1", trust=TRUSTED)
+        self.assertEqual(resolved, ("256", "今回歯科", "甲 太郎", False))
+
+    def test_exact_row_wins_over_pre_fix_rows(self):
+        """修正後の行（メイン自身の行）は、同じ番号の修正前の行より優先（信用度・食い違いを問わない）。"""
+        recorded = _recorded(
+            exact={"256-16-0": ("記録歯科", "甲 太郎")},
+            legacy={"256-16-0": None},
+        )
+        for trust in PreFixRowTrust:
+            with self.subTest(trust=trust):
+                self.assertEqual(
+                    self._resolve({}, recorded, "256-16-1", trust=trust),
+                    ("256", "記録歯科", "甲 太郎", False),
+                )
+
+    def test_not_found_when_main_unknown(self):
+        """X-0 がこの実行にも出力一覧にも無ければ NOT_FOUND（添付保留）。
+
+        同じ医院・同じ ``256-15`` の別番号のメインがあっても推定しない。
+        """
+        case_map = {"256-15-01": ("256", "A歯科", "乙 花子")}
+        recorded = _recorded(exact={"256-14-0": ("A歯科", "乙 花子")})
+        for trust in PreFixRowTrust:
+            with self.subTest(trust=trust):
+                self.assertIs(
+                    self._resolve(case_map, recorded, "256-15-1", trust=trust),
+                    AttachmentPending.NOT_FOUND,
+                )
+
+    def test_pre_fix_row_of_another_file_is_not_used_without_main(self):
+        """run 139 の 260-01-1: 入力に 260-01-0 が無い → 宿題 260-01-01 の行（A=260-01-0）へは送らない。"""
+        recorded = _recorded(legacy={"260-01-0": ("A歯科", "宿題の人")})
+        self.assertIs(
+            self._resolve({}, recorded, "260-01-1", trust=ABSENT),
+            AttachmentPending.NOT_FOUND,
+        )
+
+    def test_pre_fix_row_used_when_main_is_unique_and_rows_agree(self):
+        """メインが入力フォルダにあり、同じ短い番号のメインが他に無く、行どうしが一致 → その出力先へ。"""
+        recorded = _recorded(legacy={"256-16-0": ("記録歯科", "甲 太郎")})
+        trust = InputMains(
+            ["256-16-0【B4】実践.pdf", "256-16-11-0【チーム】実践.pdf", "256-15-01【B4】宿題.pdf"],
+        ).pre_fix_row_trust("256-16-1")
+        self.assertIs(trust, TRUSTED)
+        self.assertEqual(
+            self._resolve({}, recorded, "256-16-1", trust=trust),
+            ("256", "記録歯科", "甲 太郎", False),
+        )
+
+    def test_sibling_row_is_not_used_when_main_shares_its_short_number(self):
+        """宿題 145-01-07 が修正前に A=145-01-0 で記録され、メイン 145-01-0 は未記録。
+
+        行は 1 つで食い違いも無いが、入力フォルダに 145-01-0 と 145-01-07 がある
+        ため、その行がメイン自身の行だと言えない → AMBIGUOUS（宿題の人へは送らない）。
+        """
+        recorded = _recorded(legacy={"145-01-0": ("A歯科", "宿題の人")})
+        trust = InputMains(
+            ["145-01-0【B4】実践.pdf", "145-01-07【B4】宿題.pdf"],
+        ).pre_fix_row_trust("145-01-1")
+        self.assertIs(trust, SHARED)
+        self.assertIs(
+            self._resolve({}, recorded, "145-01-1", trust=trust),
+            AttachmentPending.AMBIGUOUS,
+        )
+
+    def test_team_main_sharing_short_number_with_homework_is_ambiguous(self):
+        """チーム実践 256-04-11-0 と宿題 256-04-12 はどちらも 256-04-1 → AMBIGUOUS。"""
+        recorded = _recorded(legacy={"256-04-1": ("B歯科", "乙 花子")})
+        trust = InputMains(
+            ["256-04-11-0【チーム】実践.pdf", "256-04-12【B3】宿題.pdf"],
+        ).pre_fix_row_trust("256-04-11-1")
+        self.assertIs(trust, SHARED)
+        self.assertIs(
+            self._resolve({}, recorded, "256-04-11-1", trust=trust),
+            AttachmentPending.AMBIGUOUS,
+        )
+
+    def test_ambiguous_when_pre_fix_rows_disagree(self):
+        """メインが入力フォルダにあっても、修正前の行どうしが食い違えば AMBIGUOUS。"""
+        recorded = _recorded(legacy={"145-01-0": None})
+        for trust in (TRUSTED, SHARED):
+            with self.subTest(trust=trust):
+                self.assertIs(
+                    self._resolve({}, recorded, "145-01-1", trust=trust),
+                    AttachmentPending.AMBIGUOUS,
+                )
+        # メインが入力に無ければ、食い違いを見る前に NOT_FOUND
+        self.assertIs(
+            self._resolve({}, recorded, "145-01-1", trust=ABSENT),
+            AttachmentPending.NOT_FOUND,
+        )
+
+    def test_team_attachment_uses_truncated_key_of_its_main(self):
+        """チーム実践 256-04-11-0 は修正前に A=256-04-1 で記録 → 256-04-11-1 はその行へ。"""
+        recorded = _recorded(legacy={
+            "256-04-1": ("B歯科", "乙 花子"),
+            "256-04-0": ("C歯科", "宿題の人"),
+        })
+        self.assertEqual(
+            self._resolve({}, recorded, "256-04-11-1", trust=TRUSTED),
+            ("256", "B歯科", "乙 花子", False),
+        )
+        self.assertIs(
+            self._resolve({}, _recorded(legacy={"256-04-1": None}), "256-04-11-1",
+                          trust=TRUSTED),
+            AttachmentPending.AMBIGUOUS,
+        )
+
+    def test_master_clinic_name_is_authoritative(self):
+        """医院名はマスターの標準表記を優先し、そのときだけ authoritative=True。"""
+        master_records = [MagicMock()]
+        sheets = self._sheets(master_clinic_name="マスター歯科")
+        for recorded in (
+            _recorded(exact={"256-16-0": ("AI歯科", "甲 太郎")}),
+            _recorded(legacy={"256-16-0": ("AI歯科", "甲 太郎")}),
+        ):
+            with self.subTest(recorded=recorded):
+                resolved = self._resolve(
+                    {}, recorded, "256-16-1", trust=TRUSTED,
+                    sheets=sheets, master_records=master_records,
+                )
+                self.assertEqual(resolved, ("256", "マスター歯科", "甲 太郎", True))
+        sheets.lookup_clinic_name.assert_called_with(master_records, "256")
+
+    def test_recorded_name_is_not_authoritative(self):
+        """マスター未登録なら記録 / 今回の医院名で、authoritative=False（AI 名へ改名しない）。"""
+        resolved = self._resolve(
+            {"256-16-0": ("256", "AI歯科", "甲 太郎")}, _recorded(), "256-16-1",
+            trust=TRUSTED,
+        )
+        self.assertEqual(resolved, ("256", "AI歯科", "甲 太郎", False))
+
+
+class TestLogAttachmentPending(unittest.TestCase):
+    """添付保留の WARNING（両モード共通の文言、メイン X-0 を示す）。"""
+
+    def _message(self, reason: AttachmentPending) -> str:
+        with self.assertLogs("jissen_comment", level="WARNING") as logs:
+            run_common.log_attachment_pending(
+                _logger, "256-04-11-1", "256-04-11-1【添付資料】補足.pdf", "新人育成塾",
+                reason,
+            )
+        self.assertEqual(len(logs.records), 1)
+        return logs.records[0].getMessage()
+
+    def test_not_found_names_x0_main_and_sheet(self):
+        self.assertEqual(
+            self._message(AttachmentPending.NOT_FOUND),
+            "添付資料を保留（エラーではありません）: 対応するメイン実践事例"
+            "（管理番号 256-04-11-0）が出力一覧「新人育成塾」にまだありません。"
+            "メインを同じ入力フォルダに入れて再実行すると自動でコピーされます: "
+            "256-04-11-1【添付資料】補足.pdf",
+        )
+
+    def test_ambiguous_asks_for_manual_copy_or_reprocessing(self):
+        self.assertEqual(
+            self._message(AttachmentPending.AMBIGUOUS),
+            "添付資料を保留（エラーではありません）: メイン実践事例（管理番号 256-04-11-0）は"
+            "出力一覧「新人育成塾」の修正前の形式の行（管理番号 256-04-1）で処理済み扱いに"
+            "なっていて、出力先の個人フォルダを 1 つに決められません。正しい個人フォルダへ手動で"
+            "コピーするか、README「増分処理（重複検知）」の手順でメインを再処理すると"
+            "自動でコピーされます: 256-04-11-1【添付資料】補足.pdf",
+        )
+
+
+class TestResolveProcessedKeys(unittest.TestCase):
+    """``resolve_processed_keys``: 完全一致 + 修正前の形式の行への互換。"""
+
+    def _sheets(self, processed: set[str], legacy: set[str]) -> MagicMock:
+        sheets = MagicMock()
+        sheets.get_processed_management_numbers.return_value = set(processed)
+        sheets.get_legacy_management_numbers.return_value = set(legacy)
+        return sheets
+
+    def test_new_row_does_not_hide_sibling_homework(self):
+        """新形式の ``256-04-03`` の行は ``256-04-08`` を隠さない。"""
+        sheets = self._sheets({"256-04-03"}, set())
+        result = run_common.resolve_processed_keys(
+            sheets, "出力一覧",
+            ["256-04-03【B3】読書_感想.pdf", "256-04-08【B3】読書_感想.pdf"], _logger,
+        )
+        self.assertIn("256-04-03", result)
+        self.assertNotIn("256-04-08", result)
+        sheets.get_processed_management_numbers.assert_called_once_with(
+            sheet_name="出力一覧",
+        )
+        sheets.get_legacy_management_numbers.assert_called_once_with(
+            sheet_name="出力一覧",
+        )
+
+    def test_new_exact_row_does_not_hide_longer_code(self):
+        """新形式の ``234-02-0`` の行は、後から来た ``234-02-02`` を隠さない。"""
+        sheets = self._sheets({"234-02-0"}, set())
+        with self.assertNoLogs("jissen_comment", level="WARNING"):
+            result = run_common.resolve_processed_keys(
+                sheets, "出力一覧", ["234-02-02【B3】読書_感想.pdf"], _logger,
+            )
+        self.assertNotIn("234-02-02", result)
+
+    def test_legacy_row_hides_files_recorded_under_truncated_key(self):
+        """修正前の行（A=256-04-0, G 空）は、旧ルールで 256-04-0 になるファイルを処理済みにする。
+
+        修正前のコードは 256-04-03 と 256-04-08 の両方を 256-04-0 と判定していた
+        ので、どちらも処理済み（修正前と同じ判定）。旧管理番号が管理番号と同じ
+        ファイル（256-16-0 / 256-17-0）は完全一致で判定する。
+        """
+        sheets = self._sheets({"256-04-0", "256-16-0"}, {"256-04-0"})
+        names = [
+            "256-04-03【B3】読書_感想.pdf",
+            "256-04-08【B3】読書_感想.pdf",
+            "256-16-0【B3】実践事例_取り組み.pdf",
+            "256-17-0【B3】実践事例_取り組み.pdf",
+            "256-05-03【B3】読書_感想.pdf",
+        ]
+        with self.assertLogs("jissen_comment", level="INFO") as logs:
+            result = run_common.resolve_processed_keys(
+                sheets, "出力一覧", names, _logger,
+            )
+        self.assertTrue({"256-04-03", "256-04-08", "256-16-0"} <= result)
+        self.assertNotIn("256-17-0", result)
+        self.assertNotIn("256-05-03", result)
+        infos = [r for r in logs.records if r.levelname == "INFO"]
+        warnings = [r for r in logs.records if r.levelname == "WARNING"]
+        self.assertEqual(len(infos), 2)
+        self.assertIn("256-04-03【B3】読書_感想.pdf", infos[0].getMessage())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("2件", warnings[0].getMessage())
+        self.assertIn("出力一覧", warnings[0].getMessage())
+
+    def test_four_segment_team_file_matches_legacy_row(self):
+        """修正前は ``256-04-11-0`` を ``256-04-1`` と記録していた → 処理済み扱い。"""
+        sheets = self._sheets({"256-04-1"}, {"256-04-1"})
+        result = run_common.resolve_processed_keys(
+            sheets, "出力一覧", ["256-04-11-0【B3】チーム実践_接遇改善.pdf"], _logger,
+        )
+        self.assertIn("256-04-11-0", result)
+
+
+class TestPassthroughAttachment(unittest.TestCase):
+    """``passthrough_attachment``: 記録内容と認証エラーの扱い。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _call(self, drive: MagicMock, sheets: MagicMock, stats: dict) -> None:
+        run_common.passthrough_attachment(
+            drive_module=drive, sheets_module=sheets, logger=_logger, stats=stats,
+            collect_draft=MagicMock(), file_id="fid_att",
+            file_name="256-16-1【添付資料】補足.pdf", mgmt_num="256-16-1",
+            clinic_number="256", clinic_name="A歯科", person_name="甲 太郎",
+            output_folder_id="out", output_sheet_name="出力一覧",
+            session_outputs_dir=self.dir,
+        )
+
+    def test_records_own_code_and_source_file_name(self):
+        drive = MagicMock()
+        drive.download_pdf.return_value = b"%PDF"
+        drive.upload_pdf_to_clinic_person.return_value = {"webViewLink": "url"}
+        sheets = MagicMock()
+        stats = {"success": 0, "error": 0}
+
+        self._call(drive, sheets, stats)
+
+        kwargs = sheets.append_output_record.call_args.kwargs
+        self.assertEqual(kwargs["management_number"], "256-16-1")
+        self.assertEqual(kwargs["sample_name"], "【添付資料】256-16-1【添付資料】補足.pdf")
+        self.assertEqual(kwargs["source_file_name"], "256-16-1【添付資料】補足.pdf")
+        self.assertEqual(stats, {"success": 1, "error": 0})
+
+    def test_google_auth_error_is_raised_not_counted(self):
+        """認証切れ（RefreshError）は 1 件ずつのエラーにせず送出する（P-024）。"""
+        drive = MagicMock()
+        drive.download_pdf.side_effect = RefreshError("invalid_grant")
+        stats = {"success": 0, "error": 0}
+
+        with self.assertRaises(RefreshError):
+            self._call(drive, MagicMock(), stats)
+        self.assertEqual(stats, {"success": 0, "error": 0})
+
+    def test_other_errors_are_counted_per_item(self):
+        drive = MagicMock()
+        drive.download_pdf.side_effect = RuntimeError("boom")
+        stats = {"success": 0, "error": 0}
+
+        with self.assertLogs("jissen_comment", level="ERROR"):
+            self._call(drive, MagicMock(), stats)
+        self.assertEqual(stats, {"success": 0, "error": 1})
 
 
 class TestDistributeTeamCopies(unittest.TestCase):
