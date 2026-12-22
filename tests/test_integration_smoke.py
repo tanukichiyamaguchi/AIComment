@@ -18,13 +18,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from src import batch_main, main
+from src import batch_main, comment_generator, main
 from src.config import LOGS_DIR
 from src.sheets_client import RecordedMains
 
@@ -91,6 +92,8 @@ def _install_main_mocks(
         "clinic_folder_id": "clinic_folder_fake",
     }
     mock_reader.extract_text.return_value = "PDFテキスト"
+    # 文字を読み取れる PDF（PDF ごと渡さない）
+    mock_gen.document_base64_for.return_value = None
     mock_gen.generate_comment_with_metadata.return_value = _make_metadata()
     # pdf_merger.make_output_filename は本物のロジックでテストしたいが、
     # 仕様に従い mock 化。ファイル名は呼び出し側で固定値を返す。
@@ -554,24 +557,66 @@ class TestMainErrorPaths(unittest.TestCase):
     @patch("src.main.comment_generator")
     @patch("src.main.sheets_client")
     @patch("src.main.drive_client")
-    def test_main_pdf_extract_failure_skips_safely(
+    def test_main_image_only_pdf_goes_document_mode(
         self, mock_drive, mock_sheets, mock_gen, mock_reader,
         mock_creator, mock_merger, mock_fonts,
     ):
-        """pdf_reader.extract_text が空文字を返す → スキップ、シート追記しない。"""
+        """文字を読み取れない PDF（extract_text が空）→ PDF ごと AI に渡して処理する。"""
         _install_main_mocks(
             mock_drive, mock_sheets, mock_gen, mock_reader,
             mock_creator, mock_merger, mock_fonts, pdf_count=3,
         )
-        # 抽出失敗を全件にシミュレート
         mock_reader.extract_text.return_value = ""
+        # 判定は本物の document_base64_for（モジュールは mock 化されているため委譲）
+        mock_gen.document_base64_for.side_effect = (
+            comment_generator.document_base64_for
+        )
 
-        main.run(test_count=0, profile_name="jissen_default")
+        with patch("src.main.gmail_client"):
+            main.run(test_count=0, profile_name="jissen_default")
+
+        expected_b64 = base64.standard_b64encode(b"%PDF-1.4 fake").decode("ascii")
+        self.assertEqual(mock_gen.generate_comment_with_metadata.call_count, 3)
+        for c in mock_gen.generate_comment_with_metadata.call_args_list:
+            self.assertEqual(c.kwargs["pdf_base64"], expected_b64)
+        self.assertEqual(mock_sheets.append_output_record.call_count, 3)
+
+    @patch("src.main.ensure_fonts")
+    @patch("src.main.pdf_merger")
+    @patch("src.main.pdf_creator")
+    @patch("src.main.pdf_reader")
+    @patch("src.main.comment_generator")
+    @patch("src.main.sheets_client")
+    @patch("src.main.drive_client")
+    def test_main_unreadable_oversized_pdf_skips_safely(
+        self, mock_drive, mock_sheets, mock_gen, mock_reader,
+        mock_creator, mock_merger, mock_fonts,
+    ):
+        """文字を読み取れず PDF ごと渡すにも大きすぎる → スキップ、シート追記しない。"""
+        _install_main_mocks(
+            mock_drive, mock_sheets, mock_gen, mock_reader,
+            mock_creator, mock_merger, mock_fonts, pdf_count=3,
+        )
+        mock_reader.extract_text.return_value = ""
+        mock_gen.document_base64_for.side_effect = (
+            comment_generator.document_base64_for
+        )
+
+        # 上限を偽 PDF（13 バイト）より小さくして「大きすぎる」を再現
+        with patch.object(comment_generator, "_MAX_PDF_DOCUMENT_BYTES", 4), \
+                self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            main.run(test_count=0, profile_name="jissen_default")
 
         # シート追記 / Claude / Drive アップロードは一切走らない
         mock_sheets.append_output_record.assert_not_called()
         mock_gen.generate_comment_with_metadata.assert_not_called()
         mock_drive.upload_pdf_to_clinic_person.assert_not_called()
+        skips = [
+            r.getMessage() for r in log_ctx.records
+            if r.getMessage().startswith("テキスト抽出失敗: ")
+        ]
+        self.assertEqual(len(skips), 3)
+        self.assertIn("大きすぎます", skips[0])
 
     @patch("src.main.ensure_fonts")
     @patch("src.main.pdf_merger")
@@ -704,6 +749,8 @@ class TestBatchE2E(unittest.TestCase):
             "clinic_folder_id": "clinic_folder_fake",
         }
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # バッチ状態管理（自動レジューム）: 未回収バッチなし
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -1260,6 +1307,8 @@ class TestTargetFolderE2E(unittest.TestCase):
             "clinic_folder_id": "clinic_folder_fake",
         }
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -1436,6 +1485,8 @@ class TestProfileModeRegressionAfterDiscoveryAdded(unittest.TestCase):
             "clinic_folder_id": "clinic_folder_fake",
         }
         mock_reader.extract_text.return_value = "テキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -1570,6 +1621,8 @@ class TestIncrementalDedupE2E(unittest.TestCase):
         mock_drive.list_pdfs.return_value = _make_pdf_files(5)
         mock_drive.download_pdf.return_value = b"%PDF-1.4 fake"
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 最初の 3 件は処理済み
         mock_sheets.get_processed_management_numbers.return_value = {
             _expected_mgmt_number(i) for i in (1, 2, 3)
@@ -1713,6 +1766,8 @@ class TestAttachmentPassthroughE2E(unittest.TestCase):
         }
         mock_sheets.get_processed_management_numbers.return_value = set()
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"
@@ -1916,6 +1971,8 @@ class TestClinicNumberFolderE2E(unittest.TestCase):
         mock_sheets.lookup_clinic_name.return_value = ""
         mock_sheets.lookup_email_by_clinic_and_person.return_value = ""
         mock_reader.extract_text.return_value = "PDFテキスト"
+        # 文字を読み取れる PDF（PDF ごと渡さない）
+        mock_gen.document_base64_for.return_value = None
         # 新 API のモック設定（自動レジューム/添付記録/チャンク分割）
         mock_sheets.get_open_batch_ids.return_value = []
         mock_sheets.BATCH_STATE_SHEET_NAME = "_バッチ管理"

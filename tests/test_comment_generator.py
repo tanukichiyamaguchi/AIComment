@@ -1,12 +1,15 @@
 """comment_generator モジュールのテスト（構造化出力 + 抽出版）。"""
 
+import base64
 import json
 import logging
 import unittest
 from unittest.mock import MagicMock, patch
 
 import anthropic
-from anthropic.types import TextBlock
+import httpx
+from anthropic.types import Message, TextBlock
+from anthropic.types.messages import MessageBatchIndividualResponse
 
 from src import comment_generator
 
@@ -14,14 +17,19 @@ from src.comment_generator import (
     EXTRACTION_SCHEMA,
     SYSTEM_PROMPT,
     PermanentRunFailureError,
+    UnreadablePdfError,
     _backoff_seconds,
     _build_extraction_request_params,
+    _build_user_content,
     _build_user_prompt,
+    _neutralize_double_quotes,
     _OverloadedError,
     _parse_extraction,
     _RETRYABLE_API_ERRORS,
     _scrub_names_from_comment,
     create_batch_requests,
+    document_base64_for,
+    estimate_request_bytes,
     generate_comment_with_metadata,
     get_batch_results,
     get_batch_status,
@@ -63,6 +71,30 @@ def _internal_server_error_503() -> anthropic.InternalServerError:
 
 def _text_block(text: str) -> TextBlock:
     return TextBlock(type="text", text=text, citations=None)
+
+
+def _message(text: str, stop_reason: str = "end_turn") -> Message:
+    """SDK の Message（本物の型）。``text`` が空なら content なし。"""
+    return Message.model_validate({
+        "id": "msg_test", "type": "message", "role": "assistant",
+        "model": "claude-sonnet-4-6",
+        "content": [{"type": "text", "text": text}] if text else [],
+        "stop_reason": stop_reason, "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    })
+
+
+def _batch_entry(
+    custom_id: str, text: str, stop_reason: str = "end_turn",
+) -> MessageBatchIndividualResponse:
+    """Batch 結果ストリームの succeeded エントリ（本物の型）。"""
+    return MessageBatchIndividualResponse.model_validate({
+        "custom_id": custom_id,
+        "result": {
+            "type": "succeeded",
+            "message": _message(text, stop_reason).model_dump(),
+        },
+    })
 
 
 def _credit_balance_error() -> anthropic.BadRequestError:
@@ -109,7 +141,16 @@ def _request_specific_bad_request() -> anthropic.BadRequestError:
     )
 
 
-def _valid_payload(comment: str = "テストコメント本文（200文字以上の想定）") -> str:
+# 品質ゲート（_MIN_COMMENT_CHARS = 100 文字）を満たす、本番相当の長さのコメント。
+_GOOD_COMMENT = (
+    "新患の方への声かけを毎日続けたことで、予約の取りこぼしが目に見えて減ったのが"
+    "本当に頼もしいですね。\n受付と診療室で情報を共有する仕組みを自分たちで作り上げた"
+    "ところに、チームの力を感じました。小さな工夫の積み重ねが数字に表れているのは、"
+    "諦めずに続けてきた証拠だと思います。\nこれからの成長がとても楽しみです。"
+)
+
+
+def _valid_payload(comment: str = _GOOD_COMMENT) -> str:
     return json.dumps(
         {
             "clinic_name": "三浦歯科医院",
@@ -197,7 +238,7 @@ class TestGenerateCommentWithMetadata(unittest.TestCase):
 
         self.assertEqual(data["clinic_name"], "三浦歯科医院")
         self.assertEqual(data["person_name"], "白川 蓮")
-        self.assertIn("テストコメント", data["comment"])
+        self.assertEqual(data["comment"], _GOOD_COMMENT)
         mock_client.messages.create.assert_called_once()
 
         # 構造化出力パラメータが渡っていること
@@ -213,7 +254,7 @@ class TestGenerateCommentWithMetadata(unittest.TestCase):
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
         success = MagicMock()
-        success.content = [_text_block(_valid_payload("OK"))]
+        success.content = [_text_block(_valid_payload())]
         mock_client.messages.create.side_effect = [
             anthropic.RateLimitError(
                 message="rate limit",
@@ -223,7 +264,7 @@ class TestGenerateCommentWithMetadata(unittest.TestCase):
             success,
         ]
         data = generate_comment_with_metadata("PDF全文")
-        self.assertEqual(data["comment"], "OK")
+        self.assertEqual(data["comment"], _GOOD_COMMENT)
         self.assertEqual(mock_sleep.call_count, 1)
 
     @patch("src.comment_generator._create_client")
@@ -249,14 +290,14 @@ class TestGenerateCommentWithMetadata(unittest.TestCase):
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
         success = MagicMock()
-        success.content = [_text_block(_valid_payload("OK"))]
+        success.content = [_text_block(_valid_payload())]
         mock_client.messages.create.side_effect = [
             _overloaded_error(),
             _overloaded_error(),
             success,
         ]
         data = generate_comment_with_metadata("PDF全文")
-        self.assertEqual(data["comment"], "OK")
+        self.assertEqual(data["comment"], _GOOD_COMMENT)
         self.assertEqual(mock_sleep.call_count, 2)  # 2回失敗 → 2回リトライ前 sleep
 
     @patch("src.comment_generator._create_client")
@@ -902,11 +943,11 @@ class TestPlanBatchChunks(unittest.TestCase):
 
 
 class TestCommentQualityGuard(unittest.TestCase):
-    """scrub 後コメントの品質ガード（Phase 23 PR-3a、warning-only）。
+    """scrub 後コメントの品質ガード。
 
-    固有名詞スクラブで本文が壊滅的に短くなったケースを WARNING で可視化する。
-    失敗化はしない（Batch で失敗化すると failed_ids → シート未記録 → 次ラン
-    再投入 → 恒久再投入ループのリスクがあるため）。
+    ``_parse_extraction`` は短いコメントを WARNING で可視化して返す。出荷の
+    可否は呼び出し側のゲートが決める（通常モードは再試行、Batch は
+    failed_ids。旧 Phase 23 PR-3a の warning-only 契約は WP5-B で廃止）。
     """
 
     def _payload(self, comment: str, clinic: str = "山田歯科医院") -> str:
@@ -977,27 +1018,395 @@ class TestCommentQualityGuard(unittest.TestCase):
         self.assertEqual(data["comment"], "")
 
     @patch("src.comment_generator._create_client")
-    def test_short_comment_not_marked_failed_in_batch_results(
+    def test_short_comment_marked_failed_in_batch_results(
         self, mock_create_client,
     ):
-        """短いコメントは failed_ids に入れない（恒久再投入ループ回避の契約）。"""
-        payload = self._payload("山田歯科医院" + "あ" * 60)
+        """scrub 後 100 字未満のコメントは出荷せず failed_ids に入れる（WP5-B）。
 
-        block = TextBlock(type="text", text=payload)
-        entry = MagicMock()
-        entry.custom_id = "file-abc"
-        entry.result.type = "succeeded"
-        entry.result.message.content = [block]
+        旧契約（warning-only で出荷）の反転。本番で 2〜26 文字のコメント 20 件が
+        「成功」として出荷され、再生成されなかった。failed_ids に入れれば
+        results に載らず、Step 4 の通常モード再生成（件数上限つき）に回る。
+        """
+        payload = self._payload("山田歯科医院" + "あ" * 60)
 
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.messages.batches.results.return_value = iter([entry])
+        mock_client.messages.batches.results.return_value = iter(
+            [_batch_entry("file-abc", payload)]
+        )
 
-        results, failed_ids = get_batch_results("batch_xx")
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            results, failed_ids = get_batch_results("batch_xx")
 
-        self.assertEqual(failed_ids, [])
-        self.assertIn("file-abc", results)
-        self.assertEqual(len(results["file-abc"]["comment"]), 60)
+        self.assertEqual(failed_ids, ["file-abc"])
+        self.assertEqual(results, {})
+        joined = "\n".join(log_ctx.output)
+        self.assertIn("Batch結果のコメントが空または規定より極端に短い: file-abc (60文字)", joined)
+
+
+
+# 本番のファイル名の形（タイトルに “…” を含む）。
+_QUOTED_FILENAME = "212-05-0【B3】実践事例_案内1枚で“〇〇”を伝える…_医院.pdf"
+_DOUBLE_QUOTE_CHARS = ('"', "＂", "“", "”", "〝", "〞", "〟")
+
+
+class TestNeutralizeDoubleQuotes(unittest.TestCase):
+    """二重引用符の無害化（WP5-A、構造化出力のフィールドずれの根本対策）。
+
+    AI がタイトルの “…” / "…" を ASCII の " のまま写すと、その " で
+    sample_title が終わったことになり、引用語句が comment に入る（本番で
+    sample_title='歯を治すだけの歯科から、' / comment='食べる力' 等 20 件）。
+    """
+
+    def test_curly_quotes_become_kagikakko(self):
+        self.assertEqual(
+            _neutralize_double_quotes("歯を治すだけの歯科から、“食べる力”を育てる"),
+            "歯を治すだけの歯科から、「食べる力」を育てる",
+        )
+
+    def test_paired_ascii_quotes_become_kagikakko(self):
+        self.assertEqual(
+            _neutralize_double_quotes('案内1枚で"違い"を伝える'),
+            "案内1枚で「違い」を伝える",
+        )
+
+    def test_fullwidth_and_double_prime_quotes(self):
+        self.assertEqual(
+            _neutralize_double_quotes("＂朝礼＂と〝笑顔〟と〝挨拶〞"),
+            "「朝礼」と「笑顔」と「挨拶」",
+        )
+
+    def test_stray_quotes_are_dropped(self):
+        self.assertEqual(_neutralize_double_quotes('模型の高さは5"です'), "模型の高さは5です")
+        self.assertEqual(_neutralize_double_quotes("＂のみ"), "のみ")
+        # 3 個目の " は対にならないので削除
+        self.assertEqual(_neutralize_double_quotes('a"b"c"d'), "a「b」cd")
+        # 行をまたぐ " は対とみなさない（両方削除）
+        self.assertEqual(
+            _neutralize_double_quotes('"一行目\n二行目"'), "一行目\n二行目",
+        )
+
+    def test_quote_free_text_unchanged(self):
+        text = "256-16-0【B3】実践事例_「笑顔」で伝える…_T’s DENTAL.pdf\n本文です。"
+        self.assertEqual(_neutralize_double_quotes(text), text)
+
+    def test_user_prompt_has_no_double_quotes(self):
+        text = '受付で"違い"を伝える案内を作りました。“食べる力”を育てます。'
+        prompt = _build_user_prompt(text, _QUOTED_FILENAME)
+        for q in _DOUBLE_QUOTE_CHARS:
+            self.assertNotIn(q, prompt)
+        self.assertIn("案内1枚で「〇〇」を伝える…_医院.pdf", prompt)
+        self.assertIn("受付で「違い」を伝える案内", prompt)
+        self.assertIn("「食べる力」を育てます", prompt)
+
+    @patch("src.comment_generator._create_client")
+    def test_sync_request_has_no_double_quotes(self, mock_create_client):
+        mock_client = MagicMock()
+        mock_create_client.return_value = mock_client
+        mock_client.messages.create.return_value = _message(_valid_payload())
+        generate_comment_with_metadata('"違い"の本文', pdf_filename=_QUOTED_FILENAME)
+        content = mock_client.messages.create.call_args.kwargs["messages"][0]["content"]
+        for q in _DOUBLE_QUOTE_CHARS:
+            self.assertNotIn(q, content)
+
+    def test_batch_request_has_no_double_quotes(self):
+        reqs = create_batch_requests([{
+            "custom_id": "file-q", "pdf_text": '"違い"の本文',
+            "pdf_file_name": _QUOTED_FILENAME,
+        }])
+        content = reqs[0]["params"]["messages"][0]["content"]
+        for q in _DOUBLE_QUOTE_CHARS:
+            self.assertNotIn(q, content)
+
+
+# 本番で出荷されたフィールドずれの応答（タイトルが引用の直前で切れ、comment が引用語句）。
+_SHIFTED_PAYLOAD = json.dumps({
+    "clinic_name": "三浦歯科医院",
+    "person_name": "白川 蓮",
+    "sample_title": "歯を治すだけの歯科から、",
+    "comment": "食べる力",
+}, ensure_ascii=False)
+
+
+class TestUsableOutputGate(unittest.TestCase):
+    """使えない出力は出荷しない（WP5-B）: 通常モードは再試行、Batch は failed_ids。"""
+
+    def _client(self, mock_create_client, responses) -> MagicMock:
+        mock_client = MagicMock()
+        mock_create_client.return_value = mock_client
+        mock_client.messages.create.side_effect = responses
+        return mock_client
+
+    @patch("src.comment_generator._create_client")
+    @patch("src.comment_generator.time.sleep")
+    def test_shifted_payload_is_retried_and_second_used(
+        self, mock_sleep, mock_create_client,
+    ):
+        client = self._client(mock_create_client, [
+            _message(_SHIFTED_PAYLOAD), _message(_valid_payload()),
+        ])
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            data = generate_comment_with_metadata(
+                "本文", pdf_filename=_QUOTED_FILENAME,
+            )
+        self.assertEqual(data["comment"], _GOOD_COMMENT)
+        self.assertEqual(data["sample_title"], "AI活用インプラント新患獲得")
+        self.assertEqual(client.messages.create.call_count, 2)
+        self.assertEqual(mock_sleep.call_count, 1)
+        self.assertIn(
+            "コメントが空または規定より極端に短い: 4文字 (試行1/6)",
+            "\n".join(log_ctx.output),
+        )
+
+    @patch("src.comment_generator._create_client")
+    @patch("src.comment_generator.time.sleep")
+    def test_short_comment_raises_after_retries(
+        self, mock_sleep, mock_create_client,
+    ):
+        client = self._client(
+            mock_create_client, [_message(_SHIFTED_PAYLOAD)] * 3,
+        )
+        with self.assertRaisesRegex(ValueError, "コメントが空または規定より極端に短い"):
+            generate_comment_with_metadata("本文", max_retries=2)
+        self.assertEqual(client.messages.create.call_count, 3)
+
+    @patch("src.comment_generator._create_client")
+    @patch("src.comment_generator.time.sleep")
+    def test_max_tokens_and_refusal_are_retried(
+        self, mock_sleep, mock_create_client,
+    ):
+        """途中で切れた JSON（max_tokens）・応答拒否（refusal）は解析せず再試行。"""
+        truncated = _valid_payload()[:40]
+        client = self._client(mock_create_client, [
+            _message(truncated, stop_reason="max_tokens"),
+            _message("", stop_reason="refusal"),
+            _message(_valid_payload()),
+        ])
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            data = generate_comment_with_metadata("本文")
+        self.assertEqual(data["comment"], _GOOD_COMMENT)
+        self.assertEqual(client.messages.create.call_count, 3)
+        joined = "\n".join(log_ctx.output)
+        self.assertIn("stop_reason=max_tokens", joined)
+        self.assertIn("stop_reason=refusal", joined)
+        self.assertNotIn("JSONパース", joined)
+
+    @patch("src.comment_generator._create_client")
+    @patch("src.comment_generator.time.sleep")
+    def test_unusable_stop_reason_raises_after_retries(
+        self, mock_sleep, mock_create_client,
+    ):
+        client = self._client(
+            mock_create_client,
+            [_message(_valid_payload()[:40], stop_reason="max_tokens")] * 2,
+        )
+        with self.assertRaisesRegex(ValueError, "stop_reason=max_tokens"):
+            generate_comment_with_metadata("本文", max_retries=1)
+        self.assertEqual(client.messages.create.call_count, 2)
+
+    @patch("src.comment_generator._create_client")
+    def test_batch_unusable_results_go_to_failed_ids(self, mock_create_client):
+        mock_client = MagicMock()
+        mock_create_client.return_value = mock_client
+        mock_client.messages.batches.results.return_value = iter([
+            _batch_entry("file-ok", _valid_payload()),
+            _batch_entry("file-maxtok", _valid_payload()[:40], "max_tokens"),
+            _batch_entry("file-refusal", "", "refusal"),
+            _batch_entry("file-shifted", _SHIFTED_PAYLOAD),
+        ])
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            results, failed_ids = get_batch_results("batch_xx")
+        self.assertEqual(list(results), ["file-ok"])
+        self.assertEqual(results["file-ok"]["comment"], _GOOD_COMMENT)
+        self.assertEqual(
+            failed_ids, ["file-maxtok", "file-refusal", "file-shifted"],
+        )
+        joined = "\n".join(log_ctx.output)
+        self.assertIn("Batch結果が途中で終了（stop_reason=max_tokens）: file-maxtok", joined)
+        self.assertIn("Batch結果が途中で終了（stop_reason=refusal）: file-refusal", joined)
+        self.assertIn("極端に短い: file-shifted (4文字)", joined)
+
+
+class TestDocumentMode(unittest.TestCase):
+    """文字を読み取れない PDF は PDF ごと document ブロックで送る（WP5-D）。"""
+
+    _SCAN_NAME = "256-17-0【B3】実践事例_スキャン提出.pdf"
+
+    def test_text_pdf_stays_text_mode(self):
+        self.assertIsNone(document_base64_for("あ" * 50, b"%PDF-1.7"))
+
+    def test_short_text_returns_single_line_base64(self):
+        pdf = b"%PDF-1.7\n" + bytes(range(256)) * 4
+        # 前後の空白は数えない（49 文字）
+        b64 = document_base64_for("\n  " + "あ" * 49 + "  \n", pdf)
+        self.assertIsInstance(b64, str)
+        self.assertEqual(base64.b64decode(b64), pdf)
+        self.assertNotIn("\n", b64)
+
+    def test_oversized_unreadable_pdf_raises(self):
+        with patch.object(comment_generator, "_MAX_PDF_DOCUMENT_BYTES", 10):
+            self.assertIsNotNone(document_base64_for("", b"x" * 10))  # 上限ちょうどは可
+            with self.assertRaises(UnreadablePdfError) as ctx:
+                document_base64_for("", b"x" * 11)
+        self.assertIn("大きすぎます", str(ctx.exception))
+        self.assertIsInstance(ctx.exception, ValueError)
+
+    def test_document_cap_fits_api_request_limit(self):
+        """base64（4/3 倍）にしても API の 1 リクエスト 32MB 上限に収まる。"""
+        b64_bytes = comment_generator._MAX_PDF_DOCUMENT_BYTES * 4 // 3
+        self.assertLess(b64_bytes + 1024 * 1024, 32 * 1024 * 1024)
+
+    def test_build_user_content_text_mode_is_plain_prompt(self):
+        self.assertEqual(
+            _build_user_content("本文テキスト", "a.pdf", None),
+            _build_user_prompt("本文テキスト", "a.pdf"),
+        )
+
+    def test_build_user_content_document_mode_shape(self):
+        content = _build_user_content("", self._SCAN_NAME, "JVBERi0xLjc=")
+        self.assertIsInstance(content, list)
+        self.assertEqual(len(content), 2)
+        # document が先、citations なし（構造化出力と併用すると 400）
+        self.assertEqual(content[0], {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": "JVBERi0xLjc=",
+            },
+        })
+        self.assertEqual(content[1]["type"], "text")
+        text = content[1]["text"]
+        self.assertIn("添付 PDF の各ページ（画像）を読んで", text)
+        self.assertIn(self._SCAN_NAME, text)
+
+    @patch("src.comment_generator._create_client")
+    def test_sync_request_sends_document_with_structured_output(
+        self, mock_create_client,
+    ):
+        mock_client = MagicMock()
+        mock_create_client.return_value = mock_client
+        mock_client.messages.create.return_value = _message(_valid_payload())
+        data = generate_comment_with_metadata(
+            "", pdf_filename=self._SCAN_NAME, pdf_base64="JVBERi0xLjc=",
+        )
+        self.assertEqual(data["comment"], _GOOD_COMMENT)
+        kwargs = mock_client.messages.create.call_args.kwargs
+        content = kwargs["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "document")
+        self.assertEqual(content[0]["source"]["data"], "JVBERi0xLjc=")
+        self.assertNotIn("citations", content[0])
+        self.assertEqual(kwargs["output_config"]["format"]["type"], "json_schema")
+
+    def test_batch_requests_send_document_only_for_scan_items(self):
+        reqs = create_batch_requests([
+            # 旧 batch_prep.json の形（pdf_base64 キーなし）もそのまま組み立てられる
+            {"custom_id": "file-text", "pdf_text": "本文", "pdf_file_name": "a.pdf"},
+            {"custom_id": "file-scan", "pdf_text": "", "pdf_file_name": self._SCAN_NAME,
+             "pdf_base64": "JVBERi0xLjc="},
+        ])
+        self.assertIsInstance(reqs[0]["params"]["messages"][0]["content"], str)
+        params = reqs[1]["params"]
+        content = list(params["messages"])[0]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0]["type"], "document")
+        self.assertNotIn("citations", content[0])
+        self.assertEqual(params["output_config"]["format"]["type"], "json_schema")
+
+    def test_estimate_request_bytes_counts_base64(self):
+        item = {"custom_id": "c", "pdf_text": "", "pdf_file_name": "a.pdf"}
+        scan = dict(item, pdf_base64="A" * 4000)
+        self.assertEqual(
+            estimate_request_bytes(scan) - estimate_request_bytes(item), 4000,
+        )
+
+
+class TestDocumentBlockThroughRealSdk(unittest.TestCase):
+    """本物の SDK で document ブロック + 構造化出力のリクエストを送る（通信なし）。
+
+    HTTP は ``httpx.MockTransport`` で横取りし、外部には一切送らない。SDK が
+    この組み合わせを受け付け、期待どおりの JSON ボディ（通常モード /
+    Batch）を組み立てることを確認する。
+    """
+
+    _B64 = base64.standard_b64encode(b"%PDF-1.7\n%scan\n").decode("ascii")
+
+    def _client(self, handler) -> anthropic.Anthropic:
+        return anthropic.Anthropic(
+            api_key="sk-ant-test-dummy",
+            max_retries=0,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+
+    @patch("src.comment_generator.time.sleep")
+    def test_messages_create_body(self, mock_sleep):
+        sent: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(
+                200, json=_message(_valid_payload()).model_dump(mode="json"),
+            )
+
+        with patch.object(
+            comment_generator, "_create_client",
+            return_value=self._client(handler),
+        ):
+            data = generate_comment_with_metadata(
+                "", pdf_filename=_QUOTED_FILENAME, max_retries=0,
+                pdf_base64=self._B64,
+            )
+
+        self.assertEqual(data["comment"], _GOOD_COMMENT)
+        self.assertEqual([r.url.path for r in sent], ["/v1/messages"])
+        body = json.loads(sent[0].content)
+        content = body["messages"][0]["content"]
+        self.assertEqual(content[0], {
+            "type": "document",
+            "source": {
+                "type": "base64", "media_type": "application/pdf",
+                "data": self._B64,
+            },
+        })
+        self.assertEqual(content[1]["type"], "text")
+        self.assertEqual(body["output_config"]["format"]["type"], "json_schema")
+
+    @patch("src.comment_generator.time.sleep")
+    def test_batches_create_body(self, mock_sleep):
+        sent: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200, json={
+                "id": "msgbatch_test", "type": "message_batch",
+                "processing_status": "in_progress",
+                "request_counts": {
+                    "processing": 1, "succeeded": 0, "errored": 0,
+                    "canceled": 0, "expired": 0,
+                },
+                "created_at": "2026-12-22T00:00:00Z",
+                "expires_at": "2026-12-23T00:00:00Z",
+                "ended_at": None, "archived_at": None,
+                "cancel_initiated_at": None, "results_url": None,
+            })
+
+        with patch.object(
+            comment_generator, "_create_client",
+            return_value=self._client(handler),
+        ):
+            batch_id = submit_batch([{
+                "custom_id": "file-scan", "pdf_text": "",
+                "pdf_file_name": _QUOTED_FILENAME, "pdf_base64": self._B64,
+            }])
+
+        self.assertEqual(batch_id, "msgbatch_test")
+        self.assertEqual([r.url.path for r in sent], ["/v1/messages/batches"])
+        params = json.loads(sent[0].content)["requests"][0]["params"]
+        content = params["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "document")
+        self.assertEqual(content[0]["source"]["data"], self._B64)
+        self.assertNotIn("citations", content[0])
+        self.assertEqual(params["output_config"]["format"]["type"], "json_schema")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ from src import discover, drive_client, gmail_client, run_common, sheets_client
 from src import pdf_reader, comment_generator, pdf_creator, pdf_merger
 from src.comment_generator import (
     PermanentRunFailureError,
+    UnreadablePdfError,
     permanent_failure_message,
 )
 from src.sheets_client import MasterRecord, RecordedMains
@@ -284,14 +285,26 @@ def run(
             try:
                 pdf_data = drive_client.download_pdf(file_id)
                 pdf_text = pdf_reader.extract_text(pdf_data)
-                if not pdf_text:
-                    logger.warning(f"テキスト抽出失敗: {file_name}")
+                # 文字を読み取れない PDF（スキャン画像のみ等）は PDF ごと AI に
+                # 渡す。大きすぎて渡せない PDF だけスキップする。
+                try:
+                    pdf_base64 = comment_generator.document_base64_for(
+                        pdf_text, pdf_data,
+                    )
+                except UnreadablePdfError as e:
+                    logger.warning(f"テキスト抽出失敗: {file_name} - {e}")
                     stats["skip"] += 1
                     continue
+                if pdf_base64:
+                    logger.info(
+                        f"文字を読み取れない PDF のため、PDF ごと AI に渡します: "
+                        f"{file_name}"
+                    )
 
                 metadata = comment_generator.generate_comment_with_metadata(
                     pdf_text=pdf_text,
                     pdf_filename=file_name,
+                    pdf_base64=pdf_base64,
                 )
                 clinic_name_from_ai = metadata["clinic_name"] or "unknown_clinic"
                 person_name = metadata["person_name"] or "unknown_person"

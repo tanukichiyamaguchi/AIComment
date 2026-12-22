@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -20,7 +22,7 @@ import httplib2
 import httpx
 from googleapiclient.errors import HttpError
 
-from src import batch_main, sheets_client
+from src import batch_main, comment_generator, sheets_client
 from src.comment_generator import PermanentRunFailureError
 from src.config import LOGS_DIR
 from src.discover import DiscoveredContext
@@ -145,10 +147,17 @@ class TestStep1UsesProfile(unittest.TestCase):
         )
 
 
+# 文字を読み取れる実践事例 PDF の本文（50 文字以上 → PDF ごとは送らない）。
+_PDF_TEXT = (
+    "新患の方への声かけを毎日続け、予約の取りこぼしを減らす取り組みを"
+    "受付と診療室の全員で半年間続けました。"
+)
+
+
 def _install_step1_mocks(mock_drive, mock_reader) -> None:
     """step1_prepare の download → extract_text を成功させる標準モック。"""
     mock_drive.download_pdf.return_value = b"%PDF-1.4 fake"
-    mock_reader.extract_text.return_value = "PDFテキスト"
+    mock_reader.extract_text.return_value = _PDF_TEXT
 
 
 class TestStep1IncrementalDedup(unittest.TestCase):
@@ -3704,6 +3713,302 @@ class TestBatchMainReportsStopReasons(unittest.TestCase):
         out = stdout.getvalue()
         self.assertIn("::error title=AI の残高不足または認証エラーで停止しました", out)
         self.assertIn("詳細: Error code: 400 - credit balance is too low", out)
+
+
+
+class TestPrepareImageOnlyPdfs(unittest.TestCase):
+    """step1: 文字を読み取れない PDF は PDF ごと AI に渡す（WP5-D）。
+
+    ``pdf_base64`` は該当 PDF の item にだけ載り、batch_prep.json にも保存
+    される（別ジョブの ``--step submit`` でもリクエストを再構築できる、CB-1）。
+    """
+
+    _TEXT_NAME = "256-16-0【B3】実践事例_医院の取り組み.pdf"
+    _SCAN_NAME = "256-17-0【B3】実践事例_スキャン提出.pdf"
+
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.drive_client")
+    def test_text_pdf_item_has_no_pdf_base64(self, mock_drive, mock_reader):
+        mock_drive.download_pdf.return_value = b"%PDF-1.7 text"
+        mock_reader.extract_text.return_value = _PDF_TEXT
+        outcome = batch_main._prepare_one_target(
+            {"id": "id_t", "name": self._TEXT_NAME},
+        )
+        self.assertEqual(outcome["status"], "ok")
+        self.assertEqual(outcome["item"]["pdf_text"], _PDF_TEXT)
+        self.assertNotIn("pdf_base64", outcome["item"])
+
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.drive_client")
+    def test_scan_pdf_item_carries_pdf_base64(self, mock_drive, mock_reader):
+        mock_drive.download_pdf.return_value = b"%PDF-1.7 scan"
+        mock_reader.extract_text.return_value = ""
+        outcome = batch_main._prepare_one_target(
+            {"id": "id_s", "name": self._SCAN_NAME},
+        )
+        self.assertEqual(outcome["status"], "ok")
+        item = outcome["item"]
+        self.assertEqual(item["pdf_text"], "")
+        self.assertEqual(
+            item["pdf_base64"],
+            base64.standard_b64encode(b"%PDF-1.7 scan").decode("ascii"),
+        )
+        self.assertEqual(item["custom_id"], batch_main._custom_id_for_file("id_s"))
+
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.drive_client")
+    def test_oversized_scan_pdf_is_skipped_with_reason(
+        self, mock_drive, mock_reader,
+    ):
+        mock_drive.download_pdf.return_value = b"%PDF-1.7 " + b"x" * 64
+        mock_reader.extract_text.return_value = "  "
+        with patch.object(comment_generator, "_MAX_PDF_DOCUMENT_BYTES", 32):
+            outcome = batch_main._prepare_one_target(
+                {"id": "id_big", "name": self._SCAN_NAME},
+            )
+        self.assertEqual(outcome["status"], "empty_text")
+        self.assertEqual(outcome["file_id"], "id_big")
+        self.assertIn("大きすぎます", outcome["error"])
+
+        items: list[dict] = []
+        skipped: list[dict] = []
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            batch_main._consume_prepare_outcome(
+                outcome, items, skipped, batch_main.setup_logging(),
+            )
+        self.assertEqual(items, [])
+        self.assertEqual(skipped, [{
+            "file_id": "id_big", "file_name": self._SCAN_NAME,
+            "reason": "empty_text_extraction", "error": outcome["error"],
+        }])
+        self.assertIn(
+            f"テキスト抽出失敗（空テキスト）: {self._SCAN_NAME} - ",
+            "\n".join(log_ctx.output),
+        )
+
+    @patch("src.batch_main.pdf_reader")
+    @patch("src.batch_main.sheets_client")
+    @patch("src.batch_main.drive_client")
+    def test_step1_saves_pdf_base64_only_for_scan_pdf(
+        self, mock_drive, mock_sheets, mock_reader,
+    ):
+        mock_drive.list_pdfs.return_value = [
+            {"id": "id_t", "name": self._TEXT_NAME},
+            {"id": "id_s", "name": self._SCAN_NAME},
+        ]
+        mock_sheets.get_processed_management_numbers.return_value = set()
+        mock_sheets.get_recorded_attachment_names.return_value = set()
+        pdfs = {"id_t": b"%PDF-1.7 text", "id_s": b"%PDF-1.7 scan"}
+        mock_drive.download_pdf.side_effect = lambda fid: pdfs[fid]
+        mock_reader.extract_text.side_effect = (
+            lambda data: _PDF_TEXT if data == pdfs["id_t"] else ""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(batch_main, "LOGS_DIR", Path(tmp)):
+                items = batch_main.step1_prepare(_make_profile(), test_count=0)
+                saved = batch_main._load_items_from_disk()
+
+        self.assertEqual(saved, items)
+        by_name = {it["pdf_file_name"]: it for it in saved}
+        self.assertNotIn("pdf_base64", by_name[self._TEXT_NAME])
+        self.assertEqual(
+            by_name[self._SCAN_NAME]["pdf_base64"],
+            base64.standard_b64encode(pdfs["id_s"]).decode("ascii"),
+        )
+
+
+def _meta_for(title: str = "事例タイトル") -> dict[str, str]:
+    """通常モード再生成（generate_comment_with_metadata）の戻り値。"""
+    return {
+        "clinic_name": "山田歯科", "person_name": "田中太郎",
+        "sample_title": title, "comment": "あ" * 150,
+    }
+
+
+class TestStep4SyncFallback(unittest.TestCase):
+    """Batch 結果の無い item を Step 4 で通常モード生成し直す（WP5-C）。
+
+    Batch の失敗・使えない出力（failed_ids）は results に載らない。本文
+    （pdf_text / pdf_base64）を持つ item は件数・期限の範囲で同期 API で
+    生成し直し、成功すれば通常どおり PDF 化・記録する。
+    """
+
+    _A = "256-16-0【B3】実践事例_医院の取り組み.pdf"
+    _B = "256-17-0【B3】実践事例_スキャン提出.pdf"
+    _C = "256-18-0【B3】実践事例_朝礼の改善.pdf"
+
+    def setUp(self):
+        patches = [
+            patch("src.batch_main.ensure_fonts"),
+            patch("src.batch_main.sheets_client"),
+            patch("src.batch_main.drive_client"),
+            patch("src.batch_main.pdf_creator"),
+            patch("src.batch_main.pdf_merger"),
+            patch("src.batch_main.comment_generator"),
+            patch("src.batch_main.gmail_client"),
+        ]
+        mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        (
+            _fonts, self.sheets, self.drive, _creator, self.merger, self.gen,
+            _gmail,
+        ) = mocks
+        _install_step4_mocks(self.drive, self.merger, self.sheets)
+        self.sheets.get_processed_management_numbers.return_value = set()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        logs_patch = patch.object(batch_main, "LOGS_DIR", Path(tmp.name))
+        logs_patch.start()
+        self.addCleanup(logs_patch.stop)
+
+    def _items(self, names: list[str]) -> list[dict]:
+        """step1 由来の items（本文つき）。"""
+        items = _make_batch_items(names)
+        for it in items:
+            it["pdf_text"] = _PDF_TEXT
+        return items
+
+    def _marker(self) -> str:
+        return self.sheets.append_completion_marker.call_args.kwargs["summary"]
+
+    def test_success_is_uploaded_and_recorded(self):
+        items = self._items([self._A, self._B])
+        items[1]["pdf_text"] = ""
+        items[1]["pdf_base64"] = "JVBERi0xLjc="
+        self.gen.generate_comment_with_metadata.side_effect = [
+            _meta_for("取り組みA"), _meta_for("スキャン提出"),
+        ]
+
+        batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+
+        calls = self.gen.generate_comment_with_metadata.call_args_list
+        self.assertEqual([c.kwargs for c in calls], [
+            {"pdf_text": _PDF_TEXT, "pdf_filename": self._A, "pdf_base64": None},
+            {"pdf_text": "", "pdf_filename": self._B, "pdf_base64": "JVBERi0xLjc="},
+        ])
+        self.assertEqual(self.drive.upload_pdf_to_clinic_person.call_count, 2)
+        rows = self.sheets.append_output_record.call_args_list
+        self.assertEqual(
+            [(c.kwargs["management_number"], c.kwargs["sample_name"]) for c in rows],
+            [("256-16-0", "取り組みA"), ("256-17-0", "スキャン提出")],
+        )
+        self.assertEqual(self._marker(), "成功 2件 / エラー 0件 / 未取得 0件")
+
+    def test_failure_is_counted_missing(self):
+        items = self._items([self._A])
+        self.gen.generate_comment_with_metadata.side_effect = ValueError(
+            "コメントが空または規定より極端に短い"
+        )
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+
+        joined = "\n".join(log_ctx.output)
+        self.assertIn(f"通常モードでの生成し直しに失敗: {self._A}", joined)
+        self.assertIn(f"コメント未取得: item_0001 ({self._A})", joined)
+        self.sheets.append_output_record.assert_not_called()
+        self.assertEqual(self._marker(), "成功 0件 / エラー 0件 / 未取得 1件")
+
+    def test_permanent_failure_halts_then_raises_after_marker(self):
+        """残高不足: 以降は再生成せず、取得済み分を PDF 化してマーカー後に停止。"""
+        items = self._items([self._A, self._B, self._C])
+        results = {items[2]["custom_id"]: _meta_for("朝礼の改善")}
+        self.gen.generate_comment_with_metadata.side_effect = (
+            PermanentRunFailureError("Error code: 400 - credit balance is too low")
+        )
+
+        with self.assertLogs("jissen_comment", level="ERROR") as log_ctx, \
+                self.assertRaises(PermanentRunFailureError):
+            batch_main.step4_generate_pdfs(_make_profile(), results, items=items)
+
+        # 1 件目で止まり、2 件目は API を呼ばない
+        self.assertEqual(self.gen.generate_comment_with_metadata.call_count, 1)
+        # Batch で取得済みの 3 件目は PDF 化・記録される
+        rows = self.sheets.append_output_record.call_args_list
+        self.assertEqual([c.kwargs["management_number"] for c in rows], ["256-18-0"])
+        # 停止の前に完了マーカーが書かれている
+        self.assertEqual(self._marker(), "成功 1件 / エラー 0件 / 未取得 2件")
+        joined = "\n".join(log_ctx.output)
+        self.assertIn("1件処理済み", joined)
+
+    def test_cap_limits_attempts_and_warns_once(self):
+        items = self._items([self._A, self._B, self._C, "256-19-0【B3】実践事例_追加.pdf"])
+        self.gen.generate_comment_with_metadata.return_value = _meta_for()
+
+        with patch.object(batch_main, "_SYNC_FALLBACK_MAX_ITEMS", 2), \
+                self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+
+        self.assertEqual(self.gen.generate_comment_with_metadata.call_count, 2)
+        self.assertEqual(self._marker(), "成功 2件 / エラー 0件 / 未取得 2件")
+        limit_warnings = [
+            r for r in log_ctx.records if "上限に達しました" in r.getMessage()
+        ]
+        self.assertEqual(len(limit_warnings), 1)
+
+    def test_past_deadline_skips_fallback(self):
+        items = self._items([self._A])
+        with self.assertLogs("jissen_comment", level="WARNING") as log_ctx:
+            batch_main.step4_generate_pdfs(
+                _make_profile(), {}, items=items,
+                fallback_deadline=time.monotonic() - 1,
+            )
+        self.gen.generate_comment_with_metadata.assert_not_called()
+        self.assertIn("上限に達しました", "\n".join(log_ctx.output))
+        self.assertEqual(self._marker(), "成功 0件 / エラー 0件 / 未取得 1件")
+
+    def test_recovery_item_without_text_is_not_attempted(self):
+        """Drive 再走査で作った回収用 item（本文なし）は API を呼ばない（P-030）。"""
+        items = _make_batch_items([self._A])
+        batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+        self.gen.generate_comment_with_metadata.assert_not_called()
+        self.assertEqual(self._marker(), "成功 0件 / エラー 0件 / 未取得 1件")
+
+    def test_processed_item_is_not_attempted(self):
+        """CB-3: 出力一覧に記録済みの PDF は再生成しない（二重課金・重複出力防止）。"""
+        items = self._items([self._A])
+        self.sheets.get_processed_management_numbers.return_value = {"256-16-0"}
+        batch_main.step4_generate_pdfs(_make_profile(), {}, items=items)
+        self.gen.generate_comment_with_metadata.assert_not_called()
+        self.assertEqual(self._marker(), "成功 0件 / エラー 0件 / 未取得 0件")
+
+
+class TestFallbackDeadlineWiring(unittest.TestCase):
+    """通常モード再生成の期限はランの 1 本の deadline（P-033）。"""
+
+    @patch("src.batch_main._mark_batches_done")
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main._collect_results_for_batches")
+    @patch("src.batch_main.step2_submit_batch")
+    @patch("src.batch_main.step1_prepare")
+    @patch("src.batch_main._resume_open_batches")
+    @patch("src.batch_main.discover.resolve_run_config")
+    def test_run_passes_poll_deadline_to_step4(
+        self, mock_resolve, mock_resume, mock_step1, mock_step2,
+        mock_collect, mock_step4, mock_mark,
+    ):
+        mock_resolve.return_value = _make_profile()
+        mock_step1.return_value = _make_batch_items(["256-16-0【B3】実践事例_a.pdf"])
+        mock_step2.return_value = ["msgbatch_1"]
+        mock_collect.return_value = {}
+        with patch("src.batch_main.time.monotonic", return_value=1000.0):
+            batch_main.run(batch_mode=True, step="all", poll_max_minutes=300)
+        self.assertEqual(
+            mock_step4.call_args.kwargs["fallback_deadline"], 1000.0 + 300 * 60,
+        )
+
+    @patch("src.batch_main._mark_batches_done")
+    @patch("src.batch_main.step4_generate_pdfs")
+    @patch("src.batch_main.step3_wait_and_get_results")
+    @patch("src.batch_main.sheets_client")
+    def test_resume_passes_its_deadline_to_step4(
+        self, mock_sheets, mock_step3, mock_step4, mock_mark,
+    ):
+        mock_sheets.get_open_batch_ids.return_value = ["msgbatch_a"]
+        mock_step3.return_value = {"file-1": _meta_for()}
+        with patch("src.batch_main.time.monotonic", return_value=500.0):
+            batch_main._resume_open_batches(_make_profile(), poll_max_seconds=600)
+        self.assertEqual(mock_step4.call_args.kwargs["fallback_deadline"], 1100.0)
 
 
 if __name__ == "__main__":

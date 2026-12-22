@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import os
@@ -16,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import httplib2
 from googleapiclient.errors import HttpError
 
+from src import comment_generator
 from src import main as main_module
 from src import sheets_client
 from src.comment_generator import PermanentRunFailureError
@@ -91,6 +93,8 @@ def _install_run_mocks(
         "clinic_folder_id": "clinic_folder_fake",
     }
     mock_reader.extract_text.return_value = "PDFテキスト"
+    # 文字を読み取れる PDF（PDF ごと渡さない）
+    mock_gen.document_base64_for.return_value = None
     mock_gen.generate_comment_with_metadata.return_value = {
         "clinic_name": "山田歯科",
         "person_name": "田中太郎",
@@ -2261,7 +2265,7 @@ class TestManagementNumberRoutingE2E(unittest.TestCase):
             "256-04-11-0【B3】チーム実践_接遇改善.pdf": ("B歯科", "乙 花子"),
         }
 
-        def _meta(pdf_text, pdf_filename):
+        def _meta(pdf_text, pdf_filename, pdf_base64=None):
             clinic, person = metas[pdf_filename]
             return {
                 "clinic_name": clinic, "person_name": person,
@@ -2361,6 +2365,85 @@ class TestManagementNumberRoutingE2E(unittest.TestCase):
         # 2 件目の添付資料には進まない（同じ失敗を繰り返さない）
         self.assertEqual(self.drive.download_pdf.call_count, 2)
         self.assertFalse(session_dir.exists())
+
+
+class TestMainImageOnlyPdfs(unittest.TestCase):
+    """文字を読み取れない PDF（スキャン画像のみ等）の扱い（通常モード）。
+
+    本文テキストが 50 文字以上ならテキストのみ（pdf_base64=None）、未満なら
+    PDF ごと AI に渡す。PDF ごと渡すにも大きすぎるものだけスキップする。
+    """
+
+    def setUp(self):
+        mocks = [p.start() for p in _RUN_PATCHES]
+        for p in _RUN_PATCHES:
+            self.addCleanup(p.stop)
+        (
+            _fonts, self.merger, self.creator, self.reader, self.gen,
+            self.sheets, self.drive, self.load_profile,
+        ) = mocks
+        self.load_profile.return_value = _make_profile()
+        self.sheets.get_processed_management_numbers.return_value = set()
+        self.sheets.get_recorded_attachment_names.return_value = set()
+        gmail_patch = patch("src.main.gmail_client")
+        gmail_patch.start()
+        self.addCleanup(gmail_patch.stop)
+
+    def test_text_pdf_scan_pdf_and_oversized_scan_pdf(self):
+        names = [
+            "256-16-0【B3】実践事例_医院の取り組み.pdf",
+            "256-17-0【B3】実践事例_スキャン提出.pdf",
+            "256-18-0【B3】実践事例_大きなスキャン.pdf",
+        ]
+        _install_run_mocks(
+            self.drive, self.gen, self.reader, self.creator, self.merger,
+            mock_sheets_client=self.sheets,
+            pdf_files=[{"id": f"id_{i}", "name": n} for i, n in enumerate(names)],
+        )
+        pdfs = {
+            "id_0": b"%PDF-1.7 text layer",
+            "id_1": b"%PDF-1.7 scan",
+            "id_2": b"%PDF-1.7 " + b"x" * 64,
+        }
+        texts = {
+            pdfs["id_0"]: (
+                "新患の方への声かけを毎日続け、予約の取りこぼしを減らす取り組みを"
+                "受付と診療室の全員で半年間続けました。"
+            ),
+            pdfs["id_1"]: "",
+            pdfs["id_2"]: " \n ",
+        }
+        self.drive.download_pdf.side_effect = lambda fid: pdfs[fid]
+        self.reader.extract_text.side_effect = lambda data: texts[data]
+        # 判定は本物の document_base64_for（モジュールは mock 化されているため委譲）
+        self.gen.document_base64_for.side_effect = (
+            comment_generator.document_base64_for
+        )
+
+        with patch.object(comment_generator, "_MAX_PDF_DOCUMENT_BYTES", 32), \
+                self.assertLogs("jissen_comment", level="INFO") as log_ctx:
+            main_module.run(test_count=0, profile_name="jissen_default")
+
+        sent = {
+            c.kwargs["pdf_filename"]: c.kwargs["pdf_base64"]
+            for c in self.gen.generate_comment_with_metadata.call_args_list
+        }
+        self.assertEqual(sent, {
+            names[0]: None,
+            names[1]: base64.standard_b64encode(pdfs["id_1"]).decode("ascii"),
+        })
+        self.assertEqual(self.sheets.append_output_record.call_count, 2)
+        messages = [r.getMessage() for r in log_ctx.records]
+        self.assertIn(
+            f"文字を読み取れない PDF のため、PDF ごと AI に渡します: {names[1]}",
+            messages,
+        )
+        skip_lines = [m for m in messages if m.startswith("テキスト抽出失敗: ")]
+        self.assertEqual(len(skip_lines), 1)
+        self.assertTrue(skip_lines[0].startswith(f"テキスト抽出失敗: {names[2]} - "))
+        self.assertIn("大きすぎます", skip_lines[0])
+        marker = self.sheets.append_completion_marker.call_args.kwargs["summary"]
+        self.assertEqual(marker, "成功 2件 / エラー 0件 / スキップ 1件")
 
 
 class TestAttachmentPreFixRows(unittest.TestCase):

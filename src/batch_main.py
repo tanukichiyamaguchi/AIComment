@@ -47,7 +47,11 @@ from src import config
 from src.config import LOGS_DIR
 from src import discover, drive_client, gmail_client, run_common, sheets_client
 from src import pdf_reader, comment_generator, pdf_creator, pdf_merger
-from src.comment_generator import PermanentRunFailureError
+from src.comment_generator import (
+    PermanentRunFailureError,
+    UnreadablePdfError,
+    permanent_failure_message,
+)
 from src.discover import RunConfig
 from src.errors import OperatorInputError
 from src.profile import ProfileConfig
@@ -215,12 +219,18 @@ def _prepare_one_target(pdf_file: dict) -> dict:
     戻り値に載せる（集計はメインスレッドの消費ループが行う）。
 
     スレッド安全性: ``drive_client.download_pdf`` は呼び出しごとに
-    thread-local のサービスを使い（PR-2b）、``pdf_reader.extract_text`` は
-    bytes 入力のステートレス関数。共有可変状態は無い。
+    thread-local のサービスを使い（PR-2b）、``pdf_reader.extract_text`` と
+    ``comment_generator.document_base64_for`` は bytes 入力のステートレス関数。
+    共有可変状態は無い。
+
+    文字を読み取れない PDF（スキャン画像のみ等）は item に ``pdf_base64`` を
+    載せ、PDF ごと AI に渡す（batch_prep.json にも pdf_text と同様に保存され、
+    別ジョブの ``--step submit`` でもリクエストを再構築できる。CB-1）。
 
     Returns:
         ``{"status": "ok", "file_name", "item"}`` /
-        ``{"status": "empty_text", "file_id", "file_name"}`` /
+        ``{"status": "empty_text", "file_id", "file_name", "error"}``
+        （文字を読み取れず PDF ごと渡すにも大きすぎる）/
         ``{"status": "error", "file_id", "file_name", "error"}``
 
     Raises:
@@ -232,8 +242,16 @@ def _prepare_one_target(pdf_file: dict) -> dict:
     try:
         pdf_data = drive_client.download_pdf(file_id)
         pdf_text = pdf_reader.extract_text(pdf_data)
+        pdf_base64 = comment_generator.document_base64_for(pdf_text, pdf_data)
     except RefreshError:
         raise
+    except UnreadablePdfError as e:
+        return {
+            "status": "empty_text",
+            "file_id": file_id,
+            "file_name": file_name,
+            "error": str(e),
+        }
     except Exception as e:
         return {
             "status": "error",
@@ -241,25 +259,18 @@ def _prepare_one_target(pdf_file: dict) -> dict:
             "file_name": file_name,
             "error": str(e),
         }
-    if not pdf_text:
-        return {
-            "status": "empty_text",
-            "file_id": file_id,
-            "file_name": file_name,
-        }
-    return {
-        "status": "ok",
-        "file_name": file_name,
-        "item": {
-            # custom_id は Drive file id 由来の安定 ID。回収時の Drive 再走査
-            # でも同じ ID を再現でき batch_results.json と確実に突合できる
-            # （CB-4）。
-            "custom_id": _custom_id_for_file(file_id),
-            "pdf_data_id": file_id,  # 後でダウンロードし直す用
-            "pdf_file_name": file_name,
-            "pdf_text": pdf_text,
-        },
+    item = {
+        # custom_id は Drive file id 由来の安定 ID。回収時の Drive 再走査
+        # でも同じ ID を再現でき batch_results.json と確実に突合できる
+        # （CB-4）。
+        "custom_id": _custom_id_for_file(file_id),
+        "pdf_data_id": file_id,  # 後でダウンロードし直す用
+        "pdf_file_name": file_name,
+        "pdf_text": pdf_text,
     }
+    if pdf_base64:
+        item["pdf_base64"] = pdf_base64
+    return {"status": "ok", "file_name": file_name, "item": item}
 
 
 def _consume_prepare_outcome(
@@ -272,13 +283,16 @@ def _consume_prepare_outcome(
     if outcome["status"] == "ok":
         items.append(outcome["item"])
     elif outcome["status"] == "empty_text":
+        detail = outcome.get("error", "")
         logger.warning(
             f"テキスト抽出失敗（空テキスト）: {outcome['file_name']}"
+            + (f" - {detail}" if detail else "")
         )
         skipped_records.append({
             "file_id": outcome["file_id"],
             "file_name": outcome["file_name"],
             "reason": "empty_text_extraction",
+            "error": detail,
         })
     else:  # "error"
         logger.warning(
@@ -783,12 +797,88 @@ def _collect_results_for_batches(
     return merged
 
 
+# ── Batch で結果が得られなかった item の通常モード再生成（Step 4） ──
+# Batch の失敗・期限切れ・使えない出力（max_tokens / refusal / コメントが空
+# または極端に短い）は results に無く、以前は「コメント未取得」のまま同じ
+# ランでは再生成されなかった。Step 4 で通常モード（同期 API、既存の再試行
+# つき）で生成し直す。通常料金（Batch の 2 倍）と時間がかかるため、件数と
+# ランの deadline（P-033）で打ち切る。
+_SYNC_FALLBACK_MAX_ITEMS = 30
+
+
+class _SyncFallback:
+    """Batch 結果の無い item を通常モードで生成し直す（件数・期限つき）。
+
+    残高不足・認証エラー（``PermanentRunFailureError``）を受けたら ``halted``
+    に保持して以降は API を呼ばない。Step 4 は取得済み分の PDF 化を続け、
+    完了マーカーを書いてから ``halted`` を送出する。
+    """
+
+    def __init__(self, deadline: float | None) -> None:
+        self.deadline = deadline
+        self.attempted = 0
+        self.halted: PermanentRunFailureError | None = None
+        self._limit_warned = False
+
+    def generate(self, item: dict, logger: Any) -> dict[str, str] | None:
+        """item のコメントを生成して返す。生成しない / できないときは None。"""
+        if not (item.get("pdf_text") or item.get("pdf_base64")):
+            # Drive 再走査で作った回収用 item（本文なし）。未記録のまま残せば
+            # 同じ step=all ランの step1 が再投入する（P-030）。
+            return None
+        if self.halted is not None:
+            return None
+        if self.attempted >= _SYNC_FALLBACK_MAX_ITEMS or (
+            self.deadline is not None and time.monotonic() > self.deadline
+        ):
+            if not self._limit_warned:
+                self._limit_warned = True
+                logger.warning(
+                    f"通常モードでの生成し直しは件数（{_SYNC_FALLBACK_MAX_ITEMS}件）"
+                    f"または実行時間の上限に達しました。残りは「コメント未取得」の"
+                    f"ままにします（出力一覧シートに記録されないため、次回の実行で"
+                    f"あらためて処理されます）。"
+                )
+            return None
+        self.attempted += 1
+        file_name = item.get("pdf_file_name", "")
+        logger.info(
+            f"Batch でコメントを取得できなかったため、通常モードで生成し直します: "
+            f"{file_name}"
+        )
+        try:
+            return comment_generator.generate_comment_with_metadata(
+                pdf_text=item.get("pdf_text", ""),
+                pdf_filename=file_name,
+                pdf_base64=item.get("pdf_base64"),
+            )
+        except PermanentRunFailureError as e:
+            # P-024: 例外クラスは直接 import したものを使う（モック耐性）。
+            self.halted = e
+            logger.error(
+                f"AI の残高不足または認証エラーのため、通常モードでの生成し直しを"
+                f"中止します。Batch で取得済みのコメントは PDF 化を続け、最後に"
+                f"エラーで停止します: {e}"
+            )
+            return None
+        except Exception as e:
+            logger.error(f"通常モードでの生成し直しに失敗: {file_name} - {e}")
+            return None
+
+
 def step4_generate_pdfs(
     profile: ProfileConfig | RunConfig,
     results: dict[str, dict[str, str]],
     items: list[dict] | None = None,
+    fallback_deadline: float | None = None,
 ) -> None:
     """Step 4: PDF生成 → Drive保存 → 出力一覧シート追記。
+
+    Batch 結果の無い item（失敗・期限切れ・使えない出力）は ``_SyncFallback``
+    で通常モードにより生成し直す（最大 ``_SYNC_FALLBACK_MAX_ITEMS`` 件、
+    ``fallback_deadline``（``time.monotonic()`` 基準）まで）。残高不足・認証
+    エラーで中止した場合は、取得済み分の PDF 化と完了マーカーの後に
+    ``PermanentRunFailureError`` を送出する。
 
     添付資料パススルー対応:
         メイン PDF の結果処理ループで管理番号 → ``(医院名, 個人名)`` の対応表
@@ -804,6 +894,7 @@ def step4_generate_pdfs(
         profile: 実行時設定（``ProfileConfig`` または ``RunConfig``）
         results: ``{custom_id: {clinic_name, person_name, sample_title, comment}}``
         items: 準備データ（Noneの場合はファイルから読み込み）
+        fallback_deadline: 通常モード再生成の期限（None なら件数上限のみ）
     """
     logger = setup_logging()
     logger.info("=== Step 4: PDF生成 & Drive保存 ===")
@@ -898,6 +989,9 @@ def step4_generate_pdfs(
     # （長時間・大量ラン対策）。ON のときは従来通り集約添付まで保持する。
     keep_outputs = config.ENABLE_GMAIL_DRAFTS
 
+    # Batch 結果の無い item を通常モードで生成し直す（件数・期限つき）。
+    fallback = _SyncFallback(fallback_deadline)
+
     # 一時ディレクトリの掃除は mkdtemp 直後からの try/finally で保証する。
     # 以前は末尾のドラフト作成呼び出しだけを finally が包んでおり、メイン
     # ループ・添付経路の per-item try に包まれていない箇所（disk 由来 JSON の
@@ -911,7 +1005,8 @@ def step4_generate_pdfs(
             # mgmt_num はどちらの分岐（results 有無）でも必要なため先に抽出する。
             mgmt_num = extract_management_number(pdf_file_name)
 
-            if custom_id not in results:
+            meta = results.get(custom_id)
+            if meta is None:
                 # results に無い item は 3 通りに分類する。回収実行
                 # （``--step results --batch-id`` / 自動レジューム）では items が
                 # ``reconstruct_items_from_drive`` による Drive 全件再走査で作られる
@@ -926,7 +1021,8 @@ def step4_generate_pdfs(
                     # だが結果を伴わないため per-item ログは出さない（回収実行での
                     # ログ洪水を防ぐ）。
                     stats["skip_already_processed"] += 1
-                elif not mgmt_num:
+                    continue
+                if not mgmt_num:
                     # 管理番号を抽出できないファイル（Drive 再走査でのみ発生し得る。
                     # step1 の通常経路では select_new_targets が事前に除外済み）。
                     logger.info(
@@ -934,17 +1030,19 @@ def step4_generate_pdfs(
                         f"外だった可能性）: {pdf_file_name}"
                     )
                     stats["skip_unsubmitted"] += 1
-                else:
-                    # 投入されたはずなのに結果が無い＝真の missing。
+                    continue
+                # 投入されたはずなのに結果が無い（Batch の失敗・期限切れ・使えない
+                # 出力）。通常モードで生成し直し、できなければ真の missing。
+                meta = fallback.generate(item, logger)
+                if meta is None:
                     logger.warning(f"コメント未取得: {custom_id} ({pdf_file_name})")
                     stats["missing"] += 1
-                continue
+                    continue
 
             # results は通常 ``_parse_extraction`` が全フィールドを保証するが、
             # 回収経路では disk（``batch_results.json``）から読むため、旧形式・
             # 手編集のファイルだとフィールドが欠落し得る。KeyError で per-item
             # try の外から抜けてラン全体が死なないよう .get で防御する。
-            meta = results[custom_id]
             clinic_name_from_ai = meta.get("clinic_name", "") or "unknown_clinic"
             person_name = meta.get("person_name", "") or "unknown_person"
             sample_title = (
@@ -1180,6 +1278,12 @@ def step4_generate_pdfs(
     # 別枠で示す。
     pending = stats["skip_attachment_pending"]
     pending_note = f" / 添付保留 {pending}件" if pending else ""
+    if fallback.attempted:
+        logger.info(
+            f"通常モードでの生成し直し: {fallback.attempted}件を試行（上限 "
+            f"{_SYNC_FALLBACK_MAX_ITEMS}件。結果は下の成功・未取得の件数に"
+            f"含まれます）"
+        )
     logger.info(
         f"Step 4完了: 成功 {stats['success']}/{total}件, "
         f"エラー {stats['error']}/{total}件, "
@@ -1201,6 +1305,17 @@ def step4_generate_pdfs(
         ),
         logger,
     )
+
+    # 生成し直しが残高不足・認証エラーで止まっていたら、取得済み分の PDF 化と
+    # マーカーを済ませた今、ランを失敗として止める（_mark_batches_done に
+    # 進まないため、次回の step=all が同じバッチを安全に再回収する）。
+    if fallback.halted is not None:
+        logger.error(
+            permanent_failure_message(
+                processed=stats["success"], detail=str(fallback.halted),
+            )
+        )
+        raise fallback.halted
 
 
 def _collect_draft_item_batch(
@@ -1438,7 +1553,9 @@ def _resume_open_batches(
                 logger.warning(f"期限切れバッチの記録に失敗: {bid}: {e}")
 
     if recovered:
-        step4_generate_pdfs(profile, recovered, items=None)
+        step4_generate_pdfs(
+            profile, recovered, items=None, fallback_deadline=deadline,
+        )
     _mark_batches_done(profile.output_sheet_name, consumed)
     logger.info(
         f"未回収バッチの回収が完了 ({len(consumed)}/{len(open_ids)}件)。"
@@ -1574,7 +1691,9 @@ def run(
         if results is None:
             results = _load_results_from_disk()
             logger.info(f"results を batch_results.json からロード ({len(results)}件)")
-        step4_generate_pdfs(cfg, results, items=items)
+        step4_generate_pdfs(
+            cfg, results, items=items, fallback_deadline=poll_deadline,
+        )
         # 回収完了をバッチ状態管理タブに記録（fail-soft）。step=pdfs 単独実行
         # では batch_ids が空のため no-op。
         _mark_batches_done(cfg.output_sheet_name, batch_ids)

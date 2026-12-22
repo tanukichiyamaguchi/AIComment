@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import random
@@ -10,7 +11,12 @@ import time
 from typing import Any
 
 import anthropic
-from anthropic.types import TextBlock
+from anthropic.types import (
+    ContentBlockParam,
+    DocumentBlockParam,
+    TextBlock,
+    TextBlockParam,
+)
 from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
 from anthropic.types.messages.batch_create_params import Request
 
@@ -362,6 +368,23 @@ SYSTEM_PROMPT = """\
 # コメント生成できるため、超過分は警告ログ付きで切り詰める。
 _MAX_PDF_TEXT_CHARS = 100_000
 
+# 二重引用符の無害化（構造化出力のフィールドずれ対策）。AI がファイル名・本文の
+# “…” / "…" を ASCII の " のまま JSON に写すと、その " で sample_title が終わった
+# ことになり、続く語句が comment に入る（本番で comment = 引用語句 2〜26 文字、
+# タイトルが引用の直前で切れる事象が 20 件以上）。プロンプトに入れる前に
+# 「」へ置き換え、対にならない " は削除する。
+_QUOTE_TRANSLATION = str.maketrans(
+    {"“": "「", "〝": "「", "”": "」", "〞": "」", "〟": "」"}
+)
+_PAIRED_STRAIGHT_QUOTES = re.compile(r'["＂]([^"＂\r\n]*)["＂]')
+
+
+def _neutralize_double_quotes(text: str) -> str:
+    """二重引用符を「」に置き換え、対にならない ``"`` / ``＂`` を削除する。"""
+    text = text.translate(_QUOTE_TRANSLATION)
+    text = _PAIRED_STRAIGHT_QUOTES.sub(r"「\1」", text)
+    return text.replace('"', "").replace("＂", "")
+
 
 def _build_user_prompt(pdf_text: str, pdf_filename: str = "") -> str:
     """ユーザープロンプトを構築する（抽出フィールドは全件共通）。
@@ -371,6 +394,8 @@ def _build_user_prompt(pdf_text: str, pdf_filename: str = "") -> str:
 
     ``pdf_text`` が ``_MAX_PDF_TEXT_CHARS`` を超える場合は切り詰める
     （200k トークンコンテキスト超過による恒久 per-item 失敗の予防）。
+    ``pdf_text`` / ``pdf_filename`` の二重引用符は ``_neutralize_double_quotes``
+    で「」に置き換える（構造化出力のフィールドずれ防止）。
     """
     if len(pdf_text) > _MAX_PDF_TEXT_CHARS:
         logger.warning(
@@ -383,7 +408,11 @@ def _build_user_prompt(pdf_text: str, pdf_filename: str = "") -> str:
             pdf_text[:_MAX_PDF_TEXT_CHARS]
             + "\n（※本文が長大なため以降を省略しています）"
         )
-    file_note = f"\nファイル名: {pdf_filename}\n" if pdf_filename else ""
+    pdf_text = _neutralize_double_quotes(pdf_text)
+    file_note = (
+        f"\nファイル名: {_neutralize_double_quotes(pdf_filename)}\n"
+        if pdf_filename else ""
+    )
     return (
         "以下は歯科医院スタッフから提出された報告ファイルです。"
         "本文から医院名・報告者氏名・タイトル（実践事例名 / 書籍名 / 取り組み名 等）を抽出し、"
@@ -391,6 +420,77 @@ def _build_user_prompt(pdf_text: str, pdf_filename: str = "") -> str:
         "コメントの書き方（文字数・トーン・禁止事項など）は system プロンプトに従ってください。"
         f"{file_note}\n---\n{pdf_text}\n---"
     )
+
+
+# ── 文字を読み取れない PDF（スキャン画像のみ等）は PDF そのものを渡す ──
+# テキスト層の無い PDF は ``pdf_reader.extract_text`` が空（または数文字）を
+# 返し、以前はスキップしていた。本文がこの文字数未満なら PDF を document
+# ブロックで添付し、AI にページ（画像）を読ませる。通常の PDF は従来どおり
+# テキストのみで送る（安価）。
+_MIN_TEXT_CHARS = 50
+# document ブロックで送る PDF の上限。base64 で約 1.33 倍（20MB → 約 27MB）に
+# なり、API の 1 リクエスト 32MB 上限に収まる。
+_MAX_PDF_DOCUMENT_BYTES = 20 * 1024 * 1024
+
+_DOCUMENT_MODE_NOTE = (
+    "（この報告ファイルは文字を読み取れなかったため、PDF そのものを添付して"
+    "います。添付 PDF の各ページ（画像）を読んで、医院名・報告者氏名・タイトルの"
+    "抽出とコメントの作成を行ってください。）\n"
+)
+
+
+class UnreadablePdfError(ValueError):
+    """文字を読み取れず、PDF ごと AI に渡すにも大きすぎる PDF（コメント生成不可）。"""
+
+
+def document_base64_for(pdf_text: str, pdf_data: bytes) -> str | None:
+    """PDF ごと AI に渡す必要があれば、その base64 文字列を返す。
+
+    Returns:
+        本文テキストが ``_MIN_TEXT_CHARS`` 文字以上なら ``None``（テキストで
+        送る）。それ未満なら PDF の base64（document ブロック用、改行なし）。
+
+    Raises:
+        UnreadablePdfError: 本文を読み取れず、PDF が
+            ``_MAX_PDF_DOCUMENT_BYTES`` を超える（この PDF はスキップする）。
+    """
+    if len(pdf_text.strip()) >= _MIN_TEXT_CHARS:
+        return None
+    if len(pdf_data) > _MAX_PDF_DOCUMENT_BYTES:
+        raise UnreadablePdfError(
+            f"文字を読み取れない PDF で、PDF ごと AI に渡すにも大きすぎます"
+            f"（{len(pdf_data) / (1024 * 1024):.1f}MB、上限 "
+            f"{_MAX_PDF_DOCUMENT_BYTES // (1024 * 1024)}MB）"
+        )
+    return base64.standard_b64encode(pdf_data).decode("ascii")
+
+
+def _build_user_content(
+    pdf_text: str,
+    pdf_filename: str = "",
+    pdf_base64: str | None = None,
+) -> str | list[ContentBlockParam]:
+    """ユーザーメッセージの content を組み立てる（通常モード / Batch 共通）。
+
+    ``pdf_base64`` が無ければ従来どおりテキストのみ（``_build_user_prompt``）。
+    あれば PDF の document ブロックとテキスト指示の 2 ブロック（document が先）。
+    citations は付けない（構造化出力と併用すると 400 になる）。
+    """
+    if not pdf_base64:
+        return _build_user_prompt(pdf_text, pdf_filename)
+    document: DocumentBlockParam = {
+        "type": "document",
+        "source": {
+            "type": "base64",
+            "media_type": "application/pdf",
+            "data": pdf_base64,
+        },
+    }
+    instruction: TextBlockParam = {
+        "type": "text",
+        "text": _build_user_prompt(_DOCUMENT_MODE_NOTE + pdf_text, pdf_filename),
+    }
+    return [document, instruction]
 
 
 _DEFAULT_TIMEOUT = 120  # seconds
@@ -471,17 +571,17 @@ def _build_extraction_request_params(
     }
 
 
-# scrub 後コメントの下限文字数（品質ガード）。プロンプトは 200〜350 字を要求
-# するが、固有名詞スクラブ（``_scrub_names_from_comment``）が本文中に混入した
-# 医院名・氏名を機械除去した結果、極端に短くなるケースがある。要求の半分未満
-# を「壊滅的な欠損」として WARNING で可視化する（P-001: 無言の劣化を出荷しない）。
-#
-# **warning-only（失敗化しない）の設計判断**: Batch モードで失敗扱いにすると
-# failed_ids → 出力シート未記録 → 次ランで再投入 → 同じ結果なら恒久再投入
-# ループ（毎回課金だけ発生）になる。これを塞ぐには「失敗管理番号の永続記録」
-# という新しい状態が必要になり Simplicity First に反するため、短いコメントも
-# 成果物として出荷し、ログ（30 日保持のアーティファクト）で運用者が追跡する。
+# scrub 後コメントの下限文字数（品質ゲート）。プロンプトは 200〜350 字を要求
+# する。これ未満（空を含む）は使えない出力として出荷しない: 通常モードは
+# 再試行し、上限到達で ValueError（PDF は未記録のまま → 次回実行で再処理）。
+# Batch は failed_ids に入れ、Step 4 の通常モード再生成（件数上限つき）に回す。
+# 以前は warning-only で出荷していたが、本番で引用符起因の 2〜26 文字の
+# コメント 20 件が「成功」として出荷され、再生成されなかった。
 _MIN_COMMENT_CHARS = 100
+
+# 使えない応答の stop_reason。max_tokens は JSON が途中で切れ、refusal は
+# 応答拒否（中身が無い / 途中まで）。どちらも再試行（Batch は failed_ids）。
+_UNUSABLE_STOP_REASONS = ("max_tokens", "refusal")
 
 
 def _parse_extraction(text: str, *, context: str = "") -> dict[str, str]:
@@ -520,7 +620,6 @@ def _parse_extraction(text: str, *, context: str = "") -> dict[str, str]:
         logger.warning(
             f"コメントが規定（200〜350字）より極端に短い: {scrubbed_len}文字"
             f"（scrub 前 {raw_len}文字）{context_note}。"
-            f"このまま PDF 化されます（ログで追跡・必要なら該当行を削除して再実行）。"
         )
     return extracted
 
@@ -564,29 +663,48 @@ def generate_comment_with_metadata(
     pdf_text: str,
     pdf_filename: str = "",
     max_retries: int = 5,
+    pdf_base64: str | None = None,
 ) -> dict[str, str]:
     """通常モードで医院名・氏名・実践事例タイトル・コメントを一括抽出/生成する。
 
     Args:
         pdf_text: PDFから抽出したテキスト全文
         pdf_filename: 元PDFのファイル名（プロンプトの補助情報として使用）
-        max_retries: APIエラー時の最大リトライ回数
+        max_retries: APIエラー・使えない応答のときの最大リトライ回数
+        pdf_base64: 文字を読み取れない PDF の base64（``document_base64_for``）。
+            指定時は PDF そのものを document ブロックで添付する。
 
     Returns:
         ``{"clinic_name", "person_name", "sample_title", "comment"}`` を必ず含む辞書。
-        AIが判別できなかったフィールドは空文字列で返る。``comment`` のみ
-        空文字列の場合は ``ValueError`` を送出する。
+        AIが判別できなかったフィールドは空文字列で返る。
+
+    Raises:
+        ValueError: 再試行しても使える応答が得られない（応答が空・途中で終了・
+            コメントが空または ``_MIN_COMMENT_CHARS`` 文字未満）。
     """
     client = _create_client()
-    user_prompt = _build_user_prompt(pdf_text, pdf_filename)
+    user_content = _build_user_content(pdf_text, pdf_filename, pdf_base64)
     base_params = _build_extraction_request_params(system_prompt=SYSTEM_PROMPT)
 
     for attempt in range(max_retries + 1):
         try:
             response = client.messages.create(
                 **base_params,
-                messages=[{"role": "user", "content": user_prompt}],
+                messages=[{"role": "user", "content": user_content}],
             )
+            if response.stop_reason in _UNUSABLE_STOP_REASONS:
+                # JSON が途中で切れている（max_tokens）か応答拒否（refusal）。
+                logger.warning(
+                    f"API応答が途中で終了しました（stop_reason="
+                    f"{response.stop_reason}） (試行{attempt + 1}/{max_retries + 1})"
+                )
+                if attempt < max_retries:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise ValueError(
+                    f"API応答が途中で終了しました（stop_reason={response.stop_reason}）"
+                )
+
             text_blocks = [
                 b for b in response.content if isinstance(b, TextBlock)
             ]
@@ -600,14 +718,17 @@ def generate_comment_with_metadata(
                 raise ValueError("API応答が空です")
 
             data = _parse_extraction(text_blocks[0].text, context=pdf_filename)
-            if not data["comment"]:
+            if len(data["comment"]) < _MIN_COMMENT_CHARS:
+                # 引用符によるフィールドずれ等の壊れた出力。出荷せず再生成する。
                 logger.warning(
-                    f"コメントが空です (試行{attempt + 1}/{max_retries + 1})"
+                    f"コメントが空または規定より極端に短い: "
+                    f"{len(data['comment'])}文字 "
+                    f"(試行{attempt + 1}/{max_retries + 1})"
                 )
                 if attempt < max_retries:
                     time.sleep(2 ** (attempt + 1))
                     continue
-                raise ValueError("コメントが空です")
+                raise ValueError("コメントが空または規定より極端に短い")
 
             logger.info(
                 f"抽出完了: clinic='{mask_name(data['clinic_name'])}' "
@@ -659,17 +780,18 @@ def create_batch_requests(
 
     Args:
         items: [{"custom_id": str, "pdf_text": str,
-                 "pdf_file_name": str (任意)}, ...]
+                 "pdf_file_name": str (任意), "pdf_base64": str (任意。
+                 文字を読み取れない PDF のみ)}, ...]
 
     Returns:
         Batch API送信用のリクエストリスト
     """
     requests: list[Request] = []
     for item in items:
-        pdf_filename = item.get("pdf_file_name", "")
-        user_prompt = _build_user_prompt(
-            pdf_text=item["pdf_text"],
-            pdf_filename=pdf_filename,
+        user_content = _build_user_content(
+            item.get("pdf_text", ""),
+            item.get("pdf_file_name", ""),
+            item.get("pdf_base64"),
         )
         params = MessageCreateParamsNonStreaming(
             model=CLAUDE_MODEL,
@@ -685,7 +807,7 @@ def create_batch_requests(
             output_config={
                 "format": {"type": "json_schema", "schema": EXTRACTION_SCHEMA},
             },
-            messages=[{"role": "user", "content": user_prompt}],
+            messages=[{"role": "user", "content": user_content}],
         )
         requests.append(Request(custom_id=item["custom_id"], params=params))
     return requests
@@ -717,13 +839,18 @@ def estimate_request_bytes(item: dict) -> int:
 
     ``json.dumps``（既定 ``ensure_ascii=True``）で実際のエスケープ後サイズを
     測る。httpx が同じ既定でシリアライズするため、実サイズとほぼ一致する
-    （こちらの方がわずかに大きめ = 安全側）。
+    （こちらの方がわずかに大きめ = 安全側）。PDF ごと送る item（文字を読み
+    取れない PDF）は base64 の長さも加える。
     """
     user_prompt = _build_user_prompt(
         pdf_text=item.get("pdf_text", ""),
         pdf_filename=item.get("pdf_file_name", ""),
     )
-    return len(json.dumps(user_prompt)) + _PER_REQUEST_OVERHEAD_BYTES
+    return (
+        len(json.dumps(user_prompt))
+        + len(item.get("pdf_base64") or "")
+        + _PER_REQUEST_OVERHEAD_BYTES
+    )
 
 
 def plan_batch_chunks(items: list[dict]) -> list[list[dict]]:
@@ -830,7 +957,8 @@ def get_batch_results(
     Returns:
         (results, failed_ids) のタプル。
         results: ``{custom_id: {clinic_name, person_name, sample_title, comment}}``
-        failed_ids: 失敗または空コメントのcustom_idのリスト
+        failed_ids: 失敗・途中終了（max_tokens / refusal）・コメントが空または
+            ``_MIN_COMMENT_CHARS`` 文字未満の custom_id のリスト
     """
     client = _create_client()
     results: dict[str, dict[str, str]] = {}
@@ -848,9 +976,18 @@ def get_batch_results(
             failed_ids.append(custom_id)
             continue
 
+        message = result.result.message
+        if message.stop_reason in _UNUSABLE_STOP_REASONS:
+            logger.warning(
+                f"Batch結果が途中で終了（stop_reason={message.stop_reason}）: "
+                f"{custom_id}"
+            )
+            failed_ids.append(custom_id)
+            continue
+
         text_blocks = [
             b
-            for b in result.result.message.content
+            for b in message.content
             if isinstance(b, TextBlock)
         ]
         if not text_blocks or not text_blocks[0].text.strip():
@@ -865,8 +1002,11 @@ def get_batch_results(
             failed_ids.append(custom_id)
             continue
 
-        if not data["comment"]:
-            logger.warning(f"Batch結果のコメントが空: {custom_id}")
+        if len(data["comment"]) < _MIN_COMMENT_CHARS:
+            logger.warning(
+                f"Batch結果のコメントが空または規定より極端に短い: {custom_id} "
+                f"({len(data['comment'])}文字)"
+            )
             failed_ids.append(custom_id)
             continue
 
