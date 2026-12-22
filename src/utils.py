@@ -287,12 +287,21 @@ def is_team_filename(filename: str) -> bool:
     Args:
         filename: PDF のファイル名
 
+    マーカーの照合は ``normalize_name_for_match`` 後の文字列で行う（全角/半角・
+    空白の違いを無視。例: ``チームMTG _…`` / ``チームＭＴＧ＿…`` もチーム事例）。
+
     Returns:
         ファイル名にチーム事例マーカーを含むなら True。
     """
     if not isinstance(filename, str):
         filename = str(filename)
-    return any(marker in filename for marker in _TEAM_FILE_MARKERS)
+    # 全角/半角・空白の揺れを吸収して照合する（本番に ``チームMTG _…``
+    # のように「_」の前へ空白が入ったファイル名があり、完全一致では
+    # チーム事例と認識されず全員配布が漏れていた）。
+    key = normalize_name_for_match(filename)
+    return any(
+        normalize_name_for_match(marker) in key for marker in _TEAM_FILE_MARKERS
+    )
 
 
 def normalize_name_for_match(name: str) -> str:

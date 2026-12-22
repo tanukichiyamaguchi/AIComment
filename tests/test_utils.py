@@ -609,6 +609,21 @@ class TestIsTeamFilename(unittest.TestCase):
     def test_non_string_input(self):
         self.assertFalse(is_team_filename(None))
 
+    def test_production_variant_with_space_before_underscore(self):
+        # 本番 11/6 の実ファイル名の形（「チームMTG _」）。従来は完全一致で
+        # 判定していたためチーム事例と認識されず、全員配布が漏れていた。
+        self.assertTrue(
+            is_team_filename("256-04-11-0【B3】チームMTG _定例ミーティング_医院.pdf")
+        )
+        self.assertTrue(is_team_filename("256-04-11-0【B3】チーム実践 _タイトル.pdf"))
+
+    def test_full_width_variants(self):
+        self.assertTrue(is_team_filename("256-04-11-0【B3】チームＭＴＧ＿タイトル.pdf"))
+        self.assertTrue(is_team_filename("256-04-11-0【B3】チーム 実践＿タイトル.pdf"))
+
+    def test_space_variant_without_underscore_is_false(self):
+        self.assertFalse(is_team_filename("001-01-0チームMTG まとめ.pdf"))
+
 
 class TestSuggestSimilarNames(unittest.TestCase):
     """``suggest_similar_names``: 「もしかして」候補（表示専用）。"""
